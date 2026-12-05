@@ -613,6 +613,28 @@ impl Physical {
             .next_back()
             .is_some_and(|(&base, &(size, _))| base <= start && end <= base.saturating_add(size))
     }
+
+    /// The memory a change of `[base, base + len)` takes away for a moment:
+    /// that, and the whole of each view it meets (`unmap` unmaps a view
+    /// whole and maps what stays of it again).
+    fn away(&self, base: usize, len: usize) -> (usize, usize) {
+        if len == 0 {
+            return (base, base);
+        }
+        let end = base.saturating_add(len);
+        let start = self
+            .views
+            .range(..=base)
+            .next_back()
+            .filter(|(at, (size, _))| at.saturating_add(*size) > base)
+            .map_or(base, |(at, _)| *at);
+        let last = self
+            .views
+            .range(..end)
+            .next_back()
+            .map_or(end, |(at, (size, _))| end.max(at.saturating_add(*size)));
+        (start, last)
+    }
 }
 
 /// Whether a page the title maps where it is mapped already is left as it is
@@ -1305,7 +1327,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
+    // into that gap (`victory_gpu::title_memory_remapping`). Reads of
+    // other memory go on.
     let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
@@ -1318,7 +1341,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         kept(n);
         return address;
     }
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = victory_gpu::title_memory_remapping_in(&[physical.away(base, n * PAGE)]);
     unmap(&mut physical, base, n * PAGE);
     let (Some(pages), Some(slices)) = (pages, slices) else {
         return address;
@@ -1415,7 +1438,7 @@ fn alias_locked(physical: &mut Physical, to: usize, from: usize, len: usize, coa
         return true;
     }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = victory_gpu::title_memory_remapping_in(&[physical.away(to, len)]);
     unmap(physical, to, len);
     let combine = coalesce
         && to.is_multiple_of(PAGE) && from.is_multiple_of(PAGE) && len.is_multiple_of(PAGE)
@@ -1546,7 +1569,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         if ops.is_empty() {
             continue;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let away: Vec<(usize, usize)> = ops.iter().map(|op| physical.away(op.at, PAGE)).collect();
+        let _changing = victory_gpu::title_memory_remapping_in(&away);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1666,7 +1690,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if ops.is_empty() {
             continue;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let away: Vec<(usize, usize)> = ops.iter().map(|op| physical.away(op.at, PAGE)).collect();
+        let _changing = victory_gpu::title_memory_remapping_in(&away);
         ok &= change(&mut physical, ops);
     }
     ok
