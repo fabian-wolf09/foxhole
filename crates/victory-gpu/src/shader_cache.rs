@@ -9,9 +9,10 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -134,7 +135,9 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    host_shader(container)?;
+    // Offline precompile exits as soon as the batch ends, so write each
+    // entry before returning rather than handing it to the background writer.
+    host_shader_with(container, false)?;
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
@@ -142,15 +145,114 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_with(container, aside())
+}
+
+fn host_shader_with(container: &[u8], write_aside: bool) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
         victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
             .map_err(|e| e.to_string())
     };
     match CACHE.get() {
+        Some(cache) if write_aside => cached_aside(cache, &translation(), container, translate),
         Some(cache) => cached(cache, &translation(), container, translate),
         None => translate(container),
     }
+}
+
+/// Whether a translation is written to the cache by a thread of its own
+/// (`VICTORY_SHADER_CACHE_ASIDE=0`: by the thread that asked, which then
+/// reads it back, as before).
+///
+/// The thread that asks may be the title's: a compute dispatch waits for
+/// its pipeline ([`crate::pipeline`]'s `compute_waits`). In a fast drive
+/// a rename of a new entry took 1.1 s while the disk was busy (wpr
+/// profile), and the title's thread that dispatched stood still for it,
+/// and every other thread of the title behind it: the picture froze.
+fn aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CACHE_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Entries translated and not on disk yet, by their path: asked for again
+/// meanwhile, they are not translated again.
+static UNWRITTEN: Mutex<Option<HashMap<PathBuf, Arc<Vec<u8>>>>> = Mutex::new(None);
+
+fn unwritten() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, Arc<Vec<u8>>>>> {
+    UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The thread that writes translated shaders to the cache.
+fn writer() -> &'static Mutex<mpsc::Sender<(Cache, PathBuf, Arc<Vec<u8>>)>> {
+    static WRITER: OnceLock<Mutex<mpsc::Sender<(Cache, PathBuf, Arc<Vec<u8>>)>>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<(Cache, PathBuf, Arc<Vec<u8>>)>();
+        let spawned = std::thread::Builder::new().name("victory-shader-cache".into()).spawn(move || {
+            for (cache, path, bytes) in receive {
+                if let Err(e) = cache.put(&path, &bytes) {
+                    tracing::debug!(path = %path.display(), error = %format!("{e:#}"), "shader cache entry not written");
+                }
+                if let Some(all) = unwritten().as_mut()
+                    && all.get(&path).is_some_and(|cur| Arc::ptr_eq(cur, &bytes))
+                {
+                    all.remove(&path);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread for the shader cache's writes");
+        }
+        Mutex::new(send)
+    })
+}
+
+/// [`cached`], with the entry of a miss written by [`writer`]'s thread:
+/// the translation is not read back from disk, and the thread that asked
+/// does not wait for the disk to take it.
+fn cached_aside(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let input = [&build[..], container].concat();
+    let converter = Translate {
+        translate,
+        ran: AtomicBool::new(false),
+    };
+    let path = cache.path_of(&converter, &input);
+    let waiting = unwritten().as_ref().and_then(|all| all.get(&path).cloned());
+    let found = match waiting {
+        Some(bytes) => decode(&bytes),
+        None if path.is_file() => {
+            let found = std::fs::read(&path).ok().and_then(|b| decode(&b));
+            if found.is_none() {
+                tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
+                let _ = std::fs::remove_file(&path);
+            }
+            found
+        }
+        None => None,
+    };
+    if let Some(shader) = found {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(path = %path.display(), "shader from the cache");
+        return Ok(shader);
+    }
+    let shader = (converter.translate)(container)?;
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(path = %path.display(), "shader translated and queued for cache");
+    let bytes = Arc::new(encode(&shader));
+    unwritten().get_or_insert_with(HashMap::new).insert(path.clone(), bytes.clone());
+    let sent = writer().lock().unwrap_or_else(|e| e.into_inner()).send((cache.clone(), path.clone(), bytes.clone()));
+    if sent.is_err()
+        && let Some(all) = unwritten().as_mut()
+        && all.get(&path).is_some_and(|cur| Arc::ptr_eq(cur, &bytes))
+    {
+        all.remove(&path);
+    }
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -514,6 +616,44 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    #[test]
+    fn translations_written_aside_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [9u8; 32];
+        let container = b"a container written aside".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(cached_aside(&cache, &build, container, translate), Ok(shader()));
+        // Written or not yet, it is not translated again.
+        assert_eq!(cached_aside(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        // Once written, it is on disk, as `cached` finds it.
+        let mut on_disk = false;
+        for _ in 0..500 {
+            if walk(dir.path()).iter().any(|e| decode(&std::fs::read(e).unwrap()) == Some(shader())) {
+                on_disk = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(on_disk, "the entry was written");
+        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        // A damaged entry is translated again; failures are not stored.
+        for e in walk(dir.path()) {
+            std::fs::write(e, b"VSH1 broken").unwrap();
+        }
+        assert_eq!(cached_aside(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        assert!(cached_aside(&cache, &build, b"other", fail).is_err());
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

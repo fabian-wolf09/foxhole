@@ -5236,8 +5236,15 @@ impl Copied<'_> {
 /// The records (`step` bytes each, the first is slot `first`) that differ
 /// between `last` and `records` (of one length) go into `out` and `last`.
 /// Most of a changed page is as it was: it is looked at sixteen records at a
-/// time.
+/// time (or four 32-byte records per AVX2 iteration).
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was verified above, and `changed_records_32_avx2`
+        // only reads/writes within `last.len().min(records.len()) / 32 * 32` bytes.
+        unsafe { changed_records_32_avx2(last, records, first, out) };
+        return;
+    }
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -5253,13 +5260,77 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+/// AVX2 fast path for 32-byte descriptor record diffs: compares 4 slots
+/// (128 bytes) per iteration via XOR/OR + `VPTEST`, storing already-loaded
+/// YMM registers directly for differing slots.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_32_avx2(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    use std::arch::x86_64::*;
+    let slots = last.len().min(records.len()) / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+    while i + 4 <= slots {
+        let off = i * 32;
+        // SAFETY: `off + 128 <= slots * 32 <= last.len().min(records.len())`.
+        unsafe {
+            let b0 = _mm256_loadu_si256(src.add(off).cast());
+            let b1 = _mm256_loadu_si256(src.add(off + 32).cast());
+            let b2 = _mm256_loadu_si256(src.add(off + 64).cast());
+            let b3 = _mm256_loadu_si256(src.add(off + 96).cast());
+            let d0 = _mm256_xor_si256(_mm256_loadu_si256(dst.add(off).cast()), b0);
+            let d1 = _mm256_xor_si256(_mm256_loadu_si256(dst.add(off + 32).cast()), b1);
+            let d2 = _mm256_xor_si256(_mm256_loadu_si256(dst.add(off + 64).cast()), b2);
+            let d3 = _mm256_xor_si256(_mm256_loadu_si256(dst.add(off + 96).cast()), b3);
+            let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            if _mm256_testz_si256(any, any) == 0 {
+                for (k, (d, b)) in [(d0, b0), (d1, b1), (d2, b2), (d3, b3)].into_iter().enumerate() {
+                    if _mm256_testz_si256(d, d) == 0 {
+                        _mm256_storeu_si256(dst.add(off + k * 32).cast(), b);
+                        out.push(first + (i + k) as u32);
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < slots {
+        let p = i * 32;
+        // SAFETY: `p + 32 <= slots * 32 <= last.len().min(records.len())`.
+        unsafe {
+            let a = _mm256_loadu_si256(dst.add(p).cast());
+            let b = _mm256_loadu_si256(src.add(p).cast());
+            let d = _mm256_xor_si256(a, b);
+            if _mm256_testz_si256(d, d) == 0 {
+                _mm256_storeu_si256(dst.add(p).cast(), b);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
     use super::changed_records;
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
-        for (step, count) in [(32usize, 128usize), (32, 2048), (16, 77), (32, 5), (32, 17)] {
+        for (step, count) in [
+            (32usize, 0usize),
+            (32, 1),
+            (32, 5),
+            (32, 7),
+            (32, 8),
+            (32, 9),
+            (32, 15),
+            (32, 16),
+            (32, 17),
+            (32, 128),
+            (32, 2048),
+            (16, 77),
+        ] {
             let mut seed = 7u64;
             let mut random = move || {
                 seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);

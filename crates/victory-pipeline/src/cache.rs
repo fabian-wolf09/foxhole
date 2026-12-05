@@ -57,20 +57,32 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.put(&path, &output)?;
+        Ok(path)
+    }
+
+    /// Where the output for `input` is kept, whether it is there yet or not.
+    pub fn path_of(&self, converter: &dyn Converter, input: &[u8]) -> PathBuf {
+        self.path_for(&CacheKey::new(converter, input))
+    }
+
+    /// Keeps `output` at `path` (one of [`Cache::path_of`]'s), so that
+    /// readers never see it partly written.
+    pub fn put(&self, path: &Path, output: &[u8]) -> Result<()> {
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
-        publish_staging(&tmp, &path, |staging, destination| {
+        publish_staging(&tmp, path, |staging, destination| {
             std::fs::rename(staging, destination)
         })?;
-        Ok(path)
+        Ok(())
     }
 }
 
@@ -289,6 +301,22 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+    }
+
+    #[test]
+    fn path_of_and_put_populate_cache_for_get_or_convert() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let converter = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let path = cache.path_of(&converter, b"hello");
+        assert!(!path.exists());
+        cache.put(&path, b"HELLO").unwrap();
+        assert_eq!(cache.get_or_convert(&converter, b"hello").unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELLO");
+        assert_eq!(converter.runs.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -3356,8 +3356,26 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hand_out_resource_inner(desc, heap, heap_flags, backing, state, clear, iid, out, true)
+}
+
+/// Like [`hand_out_resource`], with `replaces_allocation` false for internal
+/// placed view wrappers (`texture_at`, `uav_texture_at`) so creating a view
+/// over live title memory does not invalidate in-flight `texback` readbacks.
+#[allow(clippy::too_many_arguments)]
+fn hand_out_resource_inner(
+    desc: ResourceDesc,
+    heap: HeapProperties,
+    heap_flags: u32,
+    backing: Backing,
+    state: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+    replaces_allocation: bool,
+) -> HRESULT {
     #[cfg(not(windows))]
-    let _ = (state, clear);
+    let _ = (state, clear, replaces_allocation);
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -3385,7 +3403,9 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
-        crate::texback::replaced(resource.data() as usize);
+        if replaces_allocation {
+            crate::texback::replaced(resource.data() as usize);
+        }
         if !fills(&desc) {
             TARGETS_AT
                 .lock()
@@ -3714,8 +3734,7 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     let t = texture_layout(&r.desc)?;
     let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
     let at = r.data() as usize;
-    const R32_FLOAT: u32 = 41;
-    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+    if at.is_multiple_of(65536) {
         use victory_formats::texture::RenderPipeConfig;
         let pipes = match crate::console::current() {
             crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
@@ -3726,10 +3745,21 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     if !plane.layout.addressable() {
         // Recording and waiting for a GPU copy cannot produce a CPU-visible
         // plane if the console's address equation is unavailable.
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(width = r.desc.width, height = r.desc.height,
-            format = r.desc.format, swizzle = plane.layout.desc.swizzle.0,
-            "water readback skipped before GPU copy: unsupported console layout"));
+        static SEEN: std::sync::Mutex<Vec<(u64, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+        let shape = (r.desc.width, r.desc.height, r.desc.format, plane.layout.desc.swizzle.0);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&shape) {
+            seen.push(shape);
+            drop(seen);
+            tracing::warn!(
+                width = r.desc.width,
+                height = r.desc.height,
+                format = r.desc.format,
+                swizzle = plane.layout.desc.swizzle.0,
+                address = format_args!("{at:#x}"),
+                "water readback skipped before GPU copy: unsupported console layout"
+            );
+        }
         return None;
     }
     Some((plane.layout, at, t.size as usize))
@@ -3798,16 +3828,29 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if d.dimension == BUFFER {
         return None;
     }
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
     let mut out = std::ptr::null();
-    let made = create_at_address(
-        std::ptr::null(),
-        address,
-        &d,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
+    let made = if address == 0 {
+        E_INVALIDARG
+    } else {
+        hand_out_resource_inner(
+            d,
+            DEFAULT,
+            0,
+            Backing::Address(address as *mut u8),
+            0,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut out,
+            false,
+        )
+    };
     if made != S_OK {
         return None;
     }
@@ -3899,7 +3942,7 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14], view_format: u32) -
     // SAFETY: 56 bytes in the description's layout.
     let uav_desc = unsafe { r.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut out = std::ptr::null();
-    let made = hand_out_resource(
+    let made = hand_out_resource_inner(
         uav_desc,
         DEFAULT,
         0,
@@ -3908,6 +3951,7 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14], view_format: u32) -
         std::ptr::null(),
         &RESOURCE_IIDS[0],
         &mut out,
+        false,
     );
     if made != S_OK {
         return None;
@@ -4220,6 +4264,66 @@ mod tests {
         // Mirror the original placed UAV again, then resolve its paired SRV.
         assert_eq!(uav_texture_at(address, &srv, 42), Some(uav));
         assert_eq!(alias_of(view).map(|h| h.get()), Some(uav), "restore the cached target");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn water_readback_supports_typeless_128x128_and_placed_srv_views() {
+        // 128x128 R16G16_UINT (36) and 256x256 R32_TYPELESS (39) in SW_64KB_R_X (0x11b)
+        // must both match `texback::wanted` and produce an addressable console plane.
+        for (w, h, fmt) in [(256u64, 256u32, 39u32), (128, 128, 36), (128, 128, 33)] {
+            let desc = ResourceDesc { layout: 0x11b, flags: 5, ..texture(w, h, fmt, 1) };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536);
+            let mut r = std::ptr::null();
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(),
+                    at as u64,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    &PAGEABLE_IIDS[0],
+                    &mut r,
+                ),
+                S_OK
+            );
+            assert!(crate::texback::wanted(r), "{w}x{h} f{fmt} should match texback::wanted");
+            assert_eq!(
+                title_texture(r).map(|(_, base, extent)| (base, extent)),
+                Some((at, bytes)),
+                "{w}x{h} f{fmt} SW_64KB_R_X should be addressable"
+            );
+            assert_eq!(resource_release(r), 0);
+        }
+
+        // Creating an internal placed SRV wrapper via `texture_at` over the same
+        // memory must not invalidate an active readback ticket for the target.
+        let desc = ResourceDesc { layout: 0x11b, flags: 5, ..texture(256, 256, 41, 1) };
+        let bytes = footprint(&desc).unwrap().size as usize;
+        let memory = vec![0u8; bytes + 65536];
+        let at = (memory.as_ptr() as usize).next_multiple_of(65536);
+        let mut r = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                at as u64,
+                &desc,
+                0,
+                std::ptr::null(),
+                &PAGEABLE_IIDS[0],
+                &mut r,
+            ),
+            S_OK
+        );
+        if let Some(target) = crate::texback::Target::new(r) {
+            assert!(target.fresh());
+            let srv_words = [3u32, 0, 0, 0, 256, 0, 256, 0x1_0001, 41, 1, 0, 0x11b, 0, 0];
+            assert!(texture_at(at as u64, &srv_words).is_some());
+            assert!(target.fresh(), "placed SRV wrapper must not invalidate active water readback");
+        }
+        assert_eq!(resource_release(r), 0);
     }
 
     fn buffer(width: u64) -> ResourceDesc {
