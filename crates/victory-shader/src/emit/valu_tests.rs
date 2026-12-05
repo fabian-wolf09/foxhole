@@ -2182,9 +2182,17 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
     };
     let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut body = Vec::new();
-    // s[8:11] = table[0] (src typed UAV), s[12:15] = table[1] (dst typed UAV),
+    // Pick s[8:11] at run time via s20 = readfirstlane(v0) (0 on lane 0) so
+    // the table stays off the static `half_views` unsigned-twin fast path and
+    // exercises the `SLOT_TABLE_STRIDES` runtime fallback for UINT, SINT, and
+    // FLOAT views (static `half_views` tables are covered below by
+    // `halves_go_through_a_table_as_they_are_and_name_their_views`).
+    // s[8:11] = table[s20/32] (src typed UAV), s[12:15] = table[1] (dst typed UAV),
     // s[16:19] = table[2] (raw UAV dump of loaded v[2:3]).
-    body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    body.push(vop1(0x02, 20, vgpr(0))); // v_readfirstlane_b32 s20, v0
+    let mut picked_src = s_load_dwordx4(8, 4);
+    picked_src[1] = 20u32 << 25;
+    body.extend_from_slice(&picked_src);
     body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
     body.extend_from_slice(&s_load_dwordx4_off(16, 4, 64));
     // buffer_load_format_d16_xyzw v[2:3], v0, s[8:11], 0 idxen (op 0x83)
@@ -2212,6 +2220,10 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         })
         .collect();
     let shader = build_table_typed_cs(&body, used);
+    assert!(
+        shader.half_views.is_empty(),
+        "runtime-indexed table should take the SLOT_TABLE_STRIDES fallback"
+    );
     assert!(
         shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
         "table typed d16 shader should request SLOT_TABLE_STRIDES"
