@@ -103,6 +103,7 @@ fn a_buffer_size_read_as_a_number_compiles_on_the_host() {
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: Vec::new(),
+        half_views: l.half_views,
         code_table: Vec::new(),
     };
     if let Some(dxil) = super::tests::dump_dxil(&shader.dxil) {
