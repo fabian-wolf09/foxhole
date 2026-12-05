@@ -1121,8 +1121,20 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
-/// as before, they counted as not there at all).
-pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// as before, they counted as not there at all); looks that found more
+/// mapped and waited for it to stop growing ([`heap_settle`]).
+pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Frames the memory of a texture picked by index, uploaded in part
+/// before, must stop growing before it is uploaded again with more
+/// (`VICTORY_HEAP_SETTLE=<frames>`; 0 or unset: at every look that finds
+/// more, as before). All of it mapped is uploaded at once all the same.
+fn heap_settle() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_SETTLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a draw not run on the host, by reason (`pipeline::note_drop`).
@@ -3422,6 +3434,11 @@ impl State {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
+                        continue;
+                    }
+                    let settle = heap_settle();
+                    if settle > 0 && host.texture_slot_settling(index, write, frame, mapped, settle) {
+                        HEAP_TEXTURES_PARTLY[3].fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {

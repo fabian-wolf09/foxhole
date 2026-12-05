@@ -47,7 +47,30 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named
+        || n == ASKED.load(std::sync::atomic::Ordering::Relaxed)
+        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// The frame a file `go` in the capture folder asked for ([`look_for_go`]).
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// At the present of `frame`: a file `go` in the capture folder (made while
+/// the title runs, for a moment no frame number can be told ahead, such
+/// as a phone opened in a room) is taken away and the frame after the next
+/// is [`listed`], so the whole of it is recorded. Looked for every 8th
+/// frame.
+pub(crate) fn look_for_go(frame: u64) {
+    if !frame.is_multiple_of(8) {
+        return;
+    }
+    let Some(folder) = folder() else { return };
+    let go = folder.join("go");
+    if go.exists() && std::fs::remove_file(&go).is_ok() {
+        let asked = frame + 2;
+        ASKED.store(asked, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(frame = asked, "a file go in the capture folder: this frame is captured");
+    }
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to

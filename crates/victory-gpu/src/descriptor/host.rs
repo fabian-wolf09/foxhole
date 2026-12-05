@@ -982,6 +982,10 @@ struct Waiting {
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
+    /// Bytes of its memory mapped at the last look after such an upload,
+    /// and the frame they were first seen ([`TextureQueue::settling`]).
+    seen: u64,
+    seen_at: u64,
     checked: TextureRecheck,
 }
 
@@ -1022,7 +1026,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default() });
+        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, seen: 0, seen_at: 0, checked: TextureRecheck::default() });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1129,7 +1133,31 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.reschedule(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.seen, w.seen_at) = (mapped, due.saturating_sub(1));
         }
+    }
+
+    /// Whether slot `index`, uploaded in part before and now with
+    /// `mapped` bytes of its memory there (more than then, not all), waits
+    /// until its memory has stopped growing for `settle` frames: a
+    /// texture the title streams in arrives in several steps, and each was
+    /// a whole upload of it (173,000 of 365,000 uploads, half the bytes, in
+    /// a drive through the city). Looked at again in the next frame.
+    fn settling(&mut self, index: u32, write: u64, frame: u64, mapped: u64, settle: u64) -> bool {
+        let Some(w) = self.reschedule(index, write) else {
+            return false;
+        };
+        if w.mapped == 0 {
+            return false;
+        }
+        if mapped != w.seen {
+            (w.seen, w.seen_at) = (mapped, frame);
+        }
+        if frame.saturating_sub(w.seen_at) >= settle {
+            return false;
+        }
+        w.due = frame + 1;
+        true
     }
 
     /// Look at the texture again from frame `due`, unless its descriptor
@@ -1158,7 +1186,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default() });
+        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, seen: 0, seen_at: 0, checked: TextureRecheck::default() });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1981,6 +2009,11 @@ impl HostHeap {
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
+    }
+
+    /// See [`TextureQueue::settling`].
+    pub(crate) fn texture_slot_settling(&self, index: u32, write: u64, frame: u64, mapped: u64, settle: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).settling(index, write, frame, mapped, settle)
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
@@ -6221,6 +6254,30 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// A slot uploaded in part waits while its memory still grows, and
+    /// is uploaded once it has stood still for the frames asked; one never
+    /// uploaded does not wait.
+    #[test]
+    fn a_texture_uploaded_in_part_waits_until_its_memory_settles() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        let w = q.due(1, 100)[0].1;
+        // Not uploaded yet: no waiting.
+        assert!(!q.settling(3, w, 1, 100, 4));
+        // Uploaded with 100 bytes there at frame 1, looked at from frame 2.
+        q.partly(3, w, 2, 100);
+        // More at frame 2 and 3: it waits, looked at again next frame.
+        assert!(q.settling(3, w, 2, 200, 4));
+        assert!(q.due(2, 100).is_empty());
+        assert!(q.settling(3, w, 3, 300, 4));
+        // The same 300 bytes until frame 6: still waiting at 6, not at 7.
+        assert!(q.settling(3, w, 6, 300, 4));
+        assert!(!q.settling(3, w, 7, 300, 4));
+        // A write of the slot meanwhile: not this look's to decide.
+        q.written(3, 8, 0, false);
+        assert!(!q.settling(3, w, 8, 400, 4));
     }
 
     /// The queue of textures picked by index serves the slots looked at

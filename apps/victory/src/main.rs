@@ -184,12 +184,52 @@ enum Console {
     SeriesS,
 }
 
+/// Opt into Per-Monitor V2 DPI awareness before any window is created so 4K
+/// displays with Windows scaling (125–200%) report real physical pixels instead
+/// of bitmap-stretching the game window and inflating UI elements.
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    use std::ffi::c_void;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> usize;
+    }
+    // SAFETY: standard Win32 lookup and process-wide DPI awareness setup called
+    // once on the main thread before any window creation.
+    unsafe {
+        let mut user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        }
+        if user32.is_null() {
+            return;
+        }
+        let set_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+        if set_ctx != 0 {
+            let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(set_ctx);
+            if f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                return;
+            }
+        }
+        let set_aware = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast());
+        if set_aware != 0 {
+            let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(set_aware);
+            let _ = f();
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Before anything else can take the address space shaders read by
     // address (VIctory-NVIDIA e69e39c5: on players' PCs [4 GiB, 2^37) was
     // full by the first ray-traced frame and the title's upload failed).
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
+    #[cfg(windows)]
+    enable_dpi_awareness();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

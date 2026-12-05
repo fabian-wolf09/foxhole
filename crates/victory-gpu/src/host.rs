@@ -10476,7 +10476,8 @@ impl Meter {
                     textures the title fills {} alive {} MB (in blocks {} MB, {} MB of the blocks free), \
                     their levels given on demand {} MB; textures the host renders to or writes {} alive {} MB; \
                     card copies of title buffers {} MB and their before twins {} MB; \
-                    since the start {} textures the title fills let go as idle ({} MB); \
+                    since the start {} textures the title fills let go as idle ({} MB), \
+                    {} made again after that ({} MB); \
                     {} made again elsewhere ({} MB) to empty blocks, {} blocks given back, {} given up (VICTORY_TEXTURE_COMPACT)",
                     mb(card[1]),
                     mb(card[0]),
@@ -10491,6 +10492,8 @@ impl Meter {
                     mb(twins),
                     kinds[2],
                     mb(kinds[3]),
+                    kinds[4],
+                    mb(kinds[5]),
                     crate::resource::COMPACTED[0].load(Ordering::Relaxed),
                     mb(crate::resource::COMPACTED[1].load(Ordering::Relaxed)),
                     crate::pool::DRAINED[0].load(Ordering::Relaxed),
@@ -10500,14 +10503,15 @@ impl Meter {
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
-                let [same, parts, tails] =
-                    [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                let [same, parts, tails, settling] =
+                    [0, 1, 2, 3].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                 tracing::info!(
                     "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
                      {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
                      the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                      as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
+                     {same} looks that found no more mapped, {settling} that found more and waited for it to settle \
+                     (VICTORY_HEAP_SETTLE); {} slots made stale by a newer view of other memory there, \
                      {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                      {} made slots found unmapped and made null",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
