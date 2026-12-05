@@ -3538,19 +3538,84 @@ fn protect_here_as(g: &Guards, from: usize, to: usize, clean: bool) {
 }
 
 /// Uncommitted blocks found by [`uncommitted_end`] on the refresh path:
-/// block -> (end of its region in blocks, when it was asked, ms). Under Wine
-/// a `VirtualQuery` takes the process's virtual-memory lock and walks the
-/// region's pages one by one (the region after a hole can be large): ~11,500
-/// a frame here, ~55 ms of the helpers' time (run 190), most of it waiting on
-/// that lock while other threads map, unmap or protect. An entry goes when
-/// the runtime tells of a change to its blocks (allocated, remapped,
-/// unmapped, freed, split: [`holes_changed`]) and after
-/// `VICTORY_HOLE_CACHE_MS` (1,000) in any case, for a commit the runtime does
-/// not see (run 196 at 250: 12,900 hits, 1,210 misses, none dropped by a
-/// change; runs 197/198 at 1,000/4,000: 33.6/33.8 ms against 34.0-34.6). Idea and measurements shared by a community member (cache a
+/// strictly disjoint block intervals `[start, end)` with the millisecond they
+/// were queried. Under Wine a `VirtualQuery` takes the process's
+/// virtual-memory lock and walks the region's pages one by one (the region
+/// after a hole can be large): ~11,500 a frame here, ~55 ms of the helpers'
+/// time (run 190), most of it waiting on that lock while other threads map,
+/// unmap or protect. An entry goes when the runtime tells of a change to its
+/// blocks (allocated, remapped, unmapped, freed, split: [`holes_changed`])
+/// and after `VICTORY_HOLE_CACHE_MS` (1,000) in any case, for a commit the
+/// runtime does not see (run 196 at 250: 12,900 hits, 1,210 misses, none
+/// dropped by a change; runs 197/198 at 1,000/4,000: 33.6/33.8 ms against
+/// 34.0-34.6). Idea and measurements shared by a community member (cache a
 /// 64 KiB slot's answer, drop it on your own memory hooks).
 /// `VICTORY_HOLE_CACHE_MS=0`: asked every time, as before.
-static HOLES_KNOWN: Mutex<std::collections::BTreeMap<usize, (usize, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+struct HoleCache {
+    /// Disjoint uncommitted ranges: `start_block -> (end_block, queried_ms)`.
+    ranges: BTreeMap<usize, (usize, u64)>,
+    /// Bumped on every runtime invalidation so an in-flight `VirtualQuery`
+    /// never inserts a stale hole over a concurrent mapping or commit.
+    generation: u64,
+}
+
+impl HoleCache {
+    const fn new() -> Self {
+        Self {
+            ranges: BTreeMap::new(),
+            generation: 0,
+        }
+    }
+
+    /// Returns the cached uncommitted end if `block` falls inside an active
+    /// interval (`start <= block < end`) younger than `ttl` ms.
+    fn lookup(&self, block: usize, now: u64, ttl: u64) -> Option<usize> {
+        self.ranges
+            .range(..=block)
+            .next_back()
+            .filter(|&(_, &(end, at))| end > block && now.saturating_sub(at) < ttl)
+            .map(|(_, &(end, _))| end)
+    }
+
+    /// Drops every cached interval intersecting `[first, last)`. Because
+    /// intervals are kept strictly disjoint, at most one entry before `first`
+    /// can reach into `[first, last)`.
+    fn remove_overlapping(&mut self, first: usize, last: usize) {
+        if first >= last {
+            return;
+        }
+        if let Some((&b, &(end, _))) = self.ranges.range(..first).next_back()
+            && end > first
+        {
+            self.ranges.remove(&b);
+        }
+        let inside: Vec<usize> = self.ranges.range(first..last).map(|(&b, _)| b).collect();
+        for b in inside {
+            self.ranges.remove(&b);
+        }
+    }
+
+    /// Runtime memory hook: drops overlapping intervals and bumps `generation`.
+    fn invalidate(&mut self, first: usize, last: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        self.remove_overlapping(first, last);
+    }
+
+    /// Records the result of `uncommitted_end(block)` queried when `generation`
+    /// was `observed`, keeping intervals disjoint and skipping stale writes if
+    /// an invalidation raced with the query.
+    fn record(&mut self, block: usize, end: usize, now: u64, observed: u64) {
+        if self.generation != observed {
+            return;
+        }
+        self.remove_overlapping(block, end.max(block.saturating_add(1)));
+        if end > block {
+            self.ranges.insert(block, (end, now));
+        }
+    }
+}
+
+static HOLES_KNOWN: RwLock<HoleCache> = RwLock::new(HoleCache::new());
 
 fn hole_cache_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -3564,16 +3629,7 @@ fn holes_changed(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK));
-    let mut known = HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    // An entry that begins before `first` may reach into the range.
-    let reach: Vec<usize> = known.range(..first).next_back().filter(|(_, e)| e.0 > first).map(|(&b, _)| b).into_iter().collect();
-    for b in reach {
-        known.remove(&b);
-    }
-    let inside: Vec<usize> = known.range(first..last).map(|(&b, _)| b).collect();
-    for b in inside {
-        known.remove(&b);
-    }
+    HOLES_KNOWN.write().unwrap_or_else(|e| e.into_inner()).invalidate(first, last);
 }
 
 /// [`uncommitted_end`] for the refresh path, answered from [`HOLES_KNOWN`]
@@ -3584,20 +3640,18 @@ fn uncommitted_end_known(block: usize) -> usize {
         return uncommitted_end(block);
     }
     let now = crate::host::now_ms();
-    {
-        let known = HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(end, at)) = known.get(&block)
-            && now.saturating_sub(at) < ms
-        {
+    let observed = {
+        let known = HOLES_KNOWN.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(end) = known.lookup(block, now, ms) {
             return end;
         }
-    }
+        known.generation
+    };
     let end = uncommitted_end(block);
-    if end > block {
-        HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(block, (end, now));
-    } else {
-        HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&block);
-    }
+    HOLES_KNOWN
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(block, end, now, observed);
     end
 }
 
@@ -6691,5 +6745,48 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod hole_cache_tests {
+    use super::HoleCache;
+
+    /// Interior blocks of a cached hole hit without re-querying, invalidating
+    /// any block inside the hole clears the covering entry, and a query racing
+    /// with a runtime invalidation does not re-insert stale data.
+    #[test]
+    fn disjoint_hole_intervals_hit_interior_blocks_and_invalidate_cleanly() {
+        let mut cache = HoleCache::new();
+        let g0 = cache.generation;
+        cache.record(10, 20, 100, g0);
+        // Start and interior blocks all hit until TTL expires; end block misses.
+        assert_eq!(cache.lookup(10, 500, 1000), Some(20));
+        assert_eq!(cache.lookup(15, 500, 1000), Some(20));
+        assert_eq!(cache.lookup(19, 500, 1000), Some(20));
+        assert_eq!(cache.lookup(20, 500, 1000), None);
+        assert_eq!(cache.lookup(15, 1100, 1000), None);
+
+        // Recording a newer overlapping range replaces the old one cleanly so
+        // disjointness holds and invalidation never leaves a hidden outer entry.
+        cache.record(12, 20, 1100, cache.generation);
+        assert_eq!(cache.lookup(10, 1200, 1000), None);
+        assert_eq!(cache.lookup(12, 1200, 1000), Some(20));
+        assert_eq!(cache.lookup(15, 1200, 1000), Some(20));
+
+        // A runtime mapping in the middle drops the covering entry and bumps
+        // `generation`, so an in-flight query started before the hook is ignored.
+        let stale_gen = cache.generation;
+        cache.invalidate(15, 16);
+        assert_eq!(cache.lookup(12, 1200, 1000), None);
+        cache.record(12, 20, 1200, stale_gen);
+        assert_eq!(cache.lookup(12, 1200, 1000), None);
+
+        // Recording a committed block (`end == block`) evicts an expired entry.
+        let g = cache.generation;
+        cache.record(30, 40, 1200, g);
+        assert_eq!(cache.lookup(35, 2500, 1000), None);
+        cache.record(35, 35, 2500, cache.generation);
+        assert!(cache.ranges.is_empty());
     }
 }
