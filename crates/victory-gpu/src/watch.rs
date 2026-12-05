@@ -3595,6 +3595,8 @@ fn uncommitted_end_known(block: usize) -> usize {
     let end = uncommitted_end(block);
     if end > block {
         HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(block, (end, now));
+    } else {
+        HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&block);
     }
     end
 }
@@ -4954,6 +4956,18 @@ mod tests {
             assert!(writable(at));
             // SAFETY: each address is inside its committed read-write page.
             unsafe { (at as *mut u8).write_volatile(1) };
+        }
+        // Without a runtime notification, `HOLES_KNOWN` caches `late`'s
+        // uncommitted block for `VICTORY_HOLE_CACHE_MS` (default 1 s); wait
+        // for the cached entry to expire before expecting `refresh()` to spot
+        // the ordinary commit.
+        let cache_ms = super::hole_cache_ms();
+        if cache_ms > 0 {
+            let until = crate::host::now_ms().saturating_add(cache_ms);
+            while crate::host::now_ms() < until {
+                let left = until.saturating_sub(crate::host::now_ms());
+                std::thread::sleep(std::time::Duration::from_millis(left.max(1)));
+            }
         }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
     }
