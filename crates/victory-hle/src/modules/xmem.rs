@@ -598,6 +598,40 @@ impl Physical {
                 section: s.section.clone(),
             })
     }
+
+    /// Whether `at` shows `slice` already: mapping it there again changes
+    /// nothing ([`keep_same`]).
+    fn shows(&self, at: usize, slice: &Slice) -> bool {
+        self.slice_at(at).is_some_and(|s| Arc::ptr_eq(&s.section, &slice.section) && s.index == slice.index)
+    }
+
+    /// Whether one view already covers all of `[start, start + len)`.
+    fn one_view(&self, start: usize, len: usize) -> bool {
+        let Some(end) = start.checked_add(len) else { return false };
+        self.views
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(&base, &(size, _))| base <= start && end <= base.saturating_add(size))
+    }
+}
+
+/// Whether a page the title maps where it is mapped already is left as it is
+/// (`VICTORY_MAP_KEEP_SAME=0`: unmapped and mapped again, as before).
+///
+/// Each unmapping waits for the process's one address-space lock and then
+/// for every core running one of our threads to forget the page (0.36 ms a
+/// call while driving, 2 ms with eight threads mapping side by side); the
+/// title's streaming thread spent a third of its time in these calls.
+fn keep_same() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_KEEP_SAME").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Counts pages left as they were ([`keep_same`]) for the streaming log.
+fn kept(pages: usize) {
+    if pages > 0 {
+        MAPPING[15].fetch_add(pages as u64, Ordering::Relaxed);
+    }
 }
 
 /// The title's pages by number.
@@ -1042,13 +1076,13 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 /// milliseconds in all, the longest one's and waiting for the lock; the same
 /// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
 /// and by system call (unmap, split, map, commit) how many and their
-/// milliseconds.
-static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+/// milliseconds; pages mapped where they were already ([`keep_same`]).
+static MAPPING: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let n: [u64; 16] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
-    (n[0] + n[5] > 0).then(|| {
+    (n[0] + n[5] + n[15] > 0).then(|| {
         let all: Vec<String> = n
             .iter()
             .enumerate()
@@ -1272,14 +1306,22 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
-        return address;
-    };
-    let slices: Vec<Option<Slice>> = {
+    let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    if keep_same()
+        && let Some(slices) = &slices
+        && n > 0
+        && slices.iter().enumerate().all(|(i, s)| s.as_ref().is_some_and(|s| physical.shows(base + i * PAGE, s)))
+    {
+        kept(n);
+        return address;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
+    unmap(&mut physical, base, n * PAGE);
+    let (Some(pages), Some(slices)) = (pages, slices) else {
+        return address;
     };
     let mut i = 0;
     while i < n {
@@ -1359,6 +1401,19 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 }
 
 fn alias_locked(physical: &mut Physical, to: usize, from: usize, len: usize, coalesce: bool) -> bool {
+    if keep_same()
+        && from != 0
+        && len > 0
+        && to.checked_add(len).is_some()
+        && from.checked_add(len).is_some()
+        && (!coalesce || len <= PAGE || physical.one_view(to, len))
+        && (0..len)
+            .step_by(PAGE)
+            .all(|k| physical.slice_at(from + k).is_some_and(|s| physical.shows(to + k, &s)))
+    {
+        kept(len.div_ceil(PAGE));
+        return true;
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(physical, to, len);
@@ -1487,6 +1542,10 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
+        drop_kept(&physical, &mut ops);
+        if ops.is_empty() {
+            continue;
+        }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
     }
@@ -1602,6 +1661,10 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         }
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
+        }
+        drop_kept(&physical, &mut ops);
+        if ops.is_empty() {
+            continue;
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
@@ -1744,11 +1807,24 @@ impl Op {
     }
 }
 
+/// Drops ops that map a page where it is mapped already ([`keep_same`]).
+fn drop_kept(physical: &Physical, ops: &mut Vec<Op>) {
+    if keep_same() {
+        let before = ops.len();
+        ops.retain(|op| !op.slice.as_ref().is_some_and(|s| physical.shows(op.at, s)));
+        kept(before - ops.len());
+    }
+}
+
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    drop_kept(physical, &mut ops);
+    if ops.is_empty() {
+        return true;
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -2610,10 +2686,13 @@ mod tests {
                 reads
             })
         };
-        for _ in 0..2000 {
-            // The same pages at the same address: the view goes and comes
-            // back, with the same bytes.
-            assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let swapped = [pages[0], pages[2], pages[1]];
+        for i in 0..2000usize {
+            // Alternating pages 1 and 2 forces an actual unmap and remap each
+            // time even with `VICTORY_MAP_KEEP_SAME`, while page 0 keeps its
+            // value (`1`).
+            let order = if i.is_multiple_of(2) { &swapped } else { &pages };
+            assert_eq!(XMemMapPhysicalPages(a, 3, order.as_ptr()), a);
         }
         stop.store(true, Ordering::Relaxed);
         assert!(reader.join().expect("the reader never faulted") > 0);
@@ -2770,6 +2849,39 @@ mod tests {
             }
         }
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn pages_mapped_where_they_are_stay_and_others_still_move() {
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let b = a.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        unsafe {
+            a.cast::<u64>().write(1);
+            b.cast::<u64>().write(2);
+        }
+        // The same pages again, all at once, one by one and as the GPU's copy.
+        let before = MAPPING[15].load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, &pages[1]), b);
+        assert!(map_alias(a as u64, a as u64, PAGE as u64));
+        assert!(MAPPING[15].load(Ordering::Relaxed) >= before + 4);
+        let swapped = [pages[1], pages[0]];
+        let addresses = [a, b];
+        // SAFETY: mapped read-write.
+        unsafe {
+            assert_eq!((a.cast::<u64>().read(), b.cast::<u64>().read()), (1, 2));
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages.as_ptr()), 1);
+            assert_eq!((a.cast::<u64>().read(), b.cast::<u64>().read()), (1, 2));
+            // Others: they move.
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, swapped.as_ptr()), 1);
+            assert_eq!((a.cast::<u64>().read(), b.cast::<u64>().read()), (2, 1));
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]
