@@ -60,11 +60,16 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
-/// Whether title texture `resource` is of a kind copied back.
+/// Whether title texture `resource` is of a kind copied back (including its
+/// typeless format container, which `uav_texture_at` and render targets use).
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+        && crate::resource::texture_kind(resource).is_some_and(|(rw, rh, rf)| {
+            kinds
+                .iter()
+                .any(|&(w, h, f)| (rw, rh) == (w, h) && (rf == f || rf == crate::resource::family(f)))
+        })
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource

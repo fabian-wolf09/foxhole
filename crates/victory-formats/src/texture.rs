@@ -204,7 +204,7 @@ const fn render_axis(bits: [u16; 8]) -> [u16; 256] {
 }
 
 impl RenderPipeConfig {
-    fn offset(self, x: usize, y: usize) -> usize {
+    fn offset(self, x: usize, y: usize, pitch_blocks: usize) -> usize {
         static S: [[u16; 256]; 2] = [
             render_axis([4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000]),
             render_axis([0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000]),
@@ -217,7 +217,7 @@ impl RenderPipeConfig {
             Self::Pipes8Packers4 => &S,
             Self::Pipes32Packers8 => &X,
         };
-        let block = (y / 128) * 2 + x / 128;
+        let block = (y / 128) * pitch_blocks + x / 128;
         block * 65536 + usize::from(axes[0][x] ^ axes[1][y])
     }
 }
@@ -604,14 +604,22 @@ impl Layout {
         }
     }
 
-    /// Enables addressing for a single 256×256 R32 plane in a block-aligned
-    /// allocation. The caller supplies the console's pipe configuration.
+    /// Enables addressing for a single-mip 4-byte/element 2D plane up to
+    /// 256×256 in a 64 KiB block-aligned allocation (`SW_64KB_R_X`). The
+    /// caller supplies the console's pipe configuration.
     pub fn configure_render_xor(&mut self, config: RenderPipeConfig) {
         let d = &self.desc;
-        if d.dimension == Dimension::Tex2d && d.swizzle == Swizzle::SW_64KB_R_X
-            && (d.width, d.height, d.depth, d.mips) == (256, 256, 1, 1)
+        if d.dimension == Dimension::Tex2d
+            && d.swizzle == Swizzle::SW_64KB_R_X
+            && d.width <= 256
+            && d.height <= 256
+            && (d.depth, d.mips) == (1, 1)
             && (d.element_bytes, d.block, d.samples) == (4, 1, 1)
-            && self.block == [128, 128, 1] && self.size == 256 * 256 * 4
+            && self.block == [128, 128, 1]
+            && let [m] = &self.mips[..]
+            && m.offset == 0
+            && m.pitch.is_multiple_of(128)
+            && self.size >= u64::from(m.height.div_ceil(128)) * u64::from(m.pitch / 128) * 65536
         {
             self.render_xor = Some(config);
         }
@@ -652,7 +660,8 @@ impl Layout {
             });
         }
         if let Some(config) = self.render_xor {
-            return Ok(config.offset(x as usize, y as usize) as u64);
+            let pitch_blocks = (m.pitch / 128) as usize;
+            return Ok(config.offset(x as usize, y as usize, pitch_blocks) as u64);
         }
         let (slice, z) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
@@ -799,10 +808,16 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if let Some(config) = self.render_xor {
-            for y in 0..256 {
+            let pitch_blocks = (m.pitch / 128) as usize;
+            let width = m.width as usize;
+            let aligned = width & !3;
+            for y in 0..m.height as usize {
                 // X0 and X1 select adjacent dwords in both equations.
-                for x in (0..256).step_by(4) {
-                    copy_run::<DETILE>(src, dst, config.offset(x, y), y * row_pitch + 4 * x, 16);
+                for x in (0..aligned).step_by(4) {
+                    copy_run::<DETILE>(src, dst, config.offset(x, y, pitch_blocks), y * row_pitch + 4 * x, 16);
+                }
+                for x in aligned..width {
+                    copy_run::<DETILE>(src, dst, config.offset(x, y, pitch_blocks), y * row_pitch + 4 * x, 4);
                 }
             }
             return Ok(());
@@ -1136,6 +1151,50 @@ mod tests {
             }
             let mut round_trip = vec![0xfe; linear.len()];
             layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
+            assert_eq!(round_trip, linear);
+        }
+    }
+
+    #[test]
+    fn render_xor_128x128_is_bijective_and_round_trips() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 128,
+            height: 128,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let pitch = 512;
+        let mut linear = vec![0u8; 128 * pitch];
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let at = y * pitch + 4 * x;
+                linear[at..at + 4].copy_from_slice(&((y * 128 + x + 1) as u32).to_le_bytes());
+            }
+        }
+        for cfg in [RenderPipeConfig::Pipes8Packers4, RenderPipeConfig::Pipes32Packers8] {
+            let mut layout = Layout::new(&desc).unwrap();
+            assert!(!layout.addressable());
+            layout.configure_render_xor(cfg);
+            assert!(layout.addressable());
+            assert_eq!(layout.size, 65536);
+            let mut seen = vec![false; 128 * 128];
+            for y in 0..128u32 {
+                for x in 0..128u32 {
+                    let off = layout.offset(0, x, y, 0).unwrap() as usize;
+                    assert!(off < 65536 && off.is_multiple_of(4));
+                    assert!(!seen[off / 4], "collision at ({x}, {y}) -> {off:#x}");
+                    seen[off / 4] = true;
+                }
+            }
+            let mut tiled = vec![0xbc; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &linear, pitch, 128 * pitch).unwrap();
+            let mut round_trip = vec![0xfe; linear.len()];
+            layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 128 * pitch).unwrap();
             assert_eq!(round_trip, linear);
         }
     }
