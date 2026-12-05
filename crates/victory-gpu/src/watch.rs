@@ -3903,11 +3903,88 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+///
+/// By range: a read waits only for a change of memory it reads, and a
+/// change only for reads of memory it changes. One lock for all title
+/// memory had the thread that lands flights wait 30% of a fast drive
+/// (wpr profile) for the streaming's remappings, a thousand a second of
+/// 0.5 to 1 ms each, of memory it never read; and the submissions that
+/// read what it lands waited for it in turn.
+static MAPPING: Mutex<Ranges> = Mutex::new(Ranges::new());
+
+/// Woken when a read or a change of title memory ends, or a change begins
+/// ([`MAPPING`]).
+static MAPPING_MOVED: Condvar = Condvar::new();
+
+/// Title memory read in place, and changed by the runtime, as
+/// `[start, end)` ranges ([`MAPPING`]).
+struct Ranges {
+    reading: Vec<(usize, usize)>,
+    /// The change under way: one at a time (the runtime makes them one by
+    /// one anyway, and [`CHANGES`] is odd while one is under way).
+    changing: Option<Vec<(usize, usize)>>,
+    /// Changes waiting for reads to end: new reads of their memory wait
+    /// behind them, so that a stream of reads does not keep them out.
+    waiting: Vec<(usize, usize)>,
+    /// Threads waiting on [`MAPPING_MOVED`].
+    sleepers: usize,
+}
+
+impl Ranges {
+    const fn new() -> Ranges {
+        Ranges { reading: Vec::new(), changing: None, waiting: Vec::new(), sleepers: 0 }
+    }
+
+    /// Whether a read of `range` must wait.
+    fn read_waits(&self, range: (usize, usize)) -> bool {
+        self.changing.as_ref().is_some_and(|c| meets(c, range)) || meets(&self.waiting, range)
+    }
+}
+
+/// Whether one of `ranges` shares a byte with `range`.
+fn meets(ranges: &[(usize, usize)], (start, end): (usize, usize)) -> bool {
+    start < end && ranges.iter().any(|&(s, e)| s < e && s < end && start < e)
+}
+
+/// Takes one of each of `ranges` out of `list`.
+fn take_out(list: &mut Vec<(usize, usize)>, ranges: &[(usize, usize)]) {
+    for range in ranges {
+        if let Some(i) = list.iter().position(|r| r == range) {
+            list.swap_remove(i);
+        }
+    }
+}
+
+/// All of title memory: for a read or a change that does not say which.
+const ALL: (usize, usize) = (0, usize::MAX);
+
+fn mapping() -> std::sync::MutexGuard<'static, Ranges> {
+    MAPPING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits on [`MAPPING_MOVED`] once.
+fn mapping_moved(mut ranges: std::sync::MutexGuard<'static, Ranges>) -> std::sync::MutexGuard<'static, Ranges> {
+    ranges.sleepers += 1;
+    let mut ranges = MAPPING_MOVED.wait(ranges).unwrap_or_else(|e| e.into_inner());
+    ranges.sleepers -= 1;
+    ranges
+}
+
+/// Lets go of `ranges` as [`MAPPING`] is changed by `end`, and wakes who
+/// waits.
+fn mapping_ends(end: impl FnOnce(&mut Ranges)) {
+    let mut all = mapping();
+    end(&mut all);
+    let wake = all.sleepers > 0;
+    drop(all);
+    if wake {
+        MAPPING_MOVED.notify_all();
+    }
+}
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(());
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -3916,6 +3993,7 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        mapping_ends(|all| all.changing = None);
     }
 }
 
@@ -4054,6 +4132,13 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_in(&[ALL])
+}
+
+/// [`title_memory_remapping`] of `ranges` (`[start, end)`) alone: every
+/// byte that is away for a moment, or shows other memory after, must be in
+/// one. Reads of other memory go on meanwhile.
+pub fn title_memory_remapping_in(ranges: &[(usize, usize)]) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -4064,32 +4149,75 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let mine: Vec<(usize, usize)> = ranges.iter().copied().filter(|(start, end)| start < end).collect();
+    let mut all = mapping();
+    all.waiting.extend_from_slice(&mine);
+    while all.changing.is_some() || mine.iter().any(|&range| meets(&all.reading, range)) {
+        all = mapping_moved(all);
+    }
+    take_out(&mut all.waiting, &mine);
+    all.changing = Some(mine);
+    drop(all);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(())
 }
 
-/// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+/// What a read of title memory in place holds ([`title_memory_reading`]):
+/// the range it reads.
+pub struct Reading((usize, usize));
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let range = self.0;
+        if range.0 < range.1 {
+            mapping_ends(|all| take_out(&mut all.reading, &[range]));
+        }
+    }
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    title_memory_reading_in(ALL.0, ALL.1)
+}
+
+/// [`title_memory_reading`] of `[start, end)` alone: changes of other
+/// memory go on meanwhile.
+pub fn title_memory_reading_in(start: usize, end: usize) -> Reading {
+    let range = (start, end);
+    if start >= end {
+        return Reading(range);
+    }
+    let mut all = mapping();
+    while all.read_waits(range) {
+        all = mapping_moved(all);
+    }
+    all.reading.push(range);
+    Reading(range)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    title_memory_reading_now_in(ALL.0, ALL.1)
+}
+
+/// [`title_memory_reading_now`] of `[start, end)` alone.
+pub fn title_memory_reading_now_in(start: usize, end: usize) -> Option<Reading> {
+    let range = (start, end);
+    if start >= end {
+        return Some(Reading(range));
     }
+    let mut all = mapping();
+    if all.read_waits(range) {
+        return None;
+    }
+    all.reading.push(range);
+    Some(Reading(range))
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
@@ -5654,7 +5782,10 @@ mod tests {
 
 #[cfg(test)]
 mod mapping_tests {
-    use super::{title_memory_reading, title_memory_remapping};
+    use super::{
+        title_memory_reading, title_memory_reading_in, title_memory_reading_now_in, title_memory_remapping,
+        title_memory_remapping_in,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -5699,6 +5830,45 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    /// Reads and changes of title memory wait for each other only where
+    /// their ranges meet; a change waiting for a read keeps new reads of
+    /// its memory out, and not others.
+    #[test]
+    fn reads_and_remappings_of_other_memory_do_not_wait() {
+        // (Far from what other tests use; a test that takes all of title
+        // memory at once only delays these.)
+        const A: (usize, usize) = (0x7f00_0000_0000, 0x7f00_0001_0000);
+        const B: (usize, usize) = (0x7f00_0002_0000, 0x7f00_0003_0000);
+        let reading = title_memory_reading_in(A.0, A.1);
+        // Empty ranges never block or get blocked.
+        assert!(title_memory_reading_now_in(A.0, A.0).is_some());
+        // A change of other memory begins and ends under the read.
+        std::thread::spawn(|| drop(title_memory_remapping_in(&[B]))).join().unwrap();
+        // One of the read memory waits for it.
+        let changed = Arc::new(AtomicBool::new(false));
+        let (began, wait) = mpsc::channel();
+        let change = {
+            let changed = changed.clone();
+            std::thread::spawn(move || {
+                began.send(()).unwrap();
+                let _changing = title_memory_remapping_in(&[(A.1 - 0x1000, B.0)]);
+                changed.store(true, Ordering::SeqCst);
+            })
+        };
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!changed.load(Ordering::SeqCst), "memory changed under a read of it");
+        // Waiting, it keeps a new read of its memory out, and not one of
+        // other memory.
+        assert!(title_memory_reading_now_in(A.1 - 0x1000, A.1).is_none());
+        assert!(title_memory_reading_now_in(A.0, A.0 + 0x1000).is_some());
+        assert!(title_memory_reading_now_in(B.0, B.1).is_some());
+        drop(reading);
+        change.join().unwrap();
+        assert!(changed.load(Ordering::SeqCst));
+        assert!(title_memory_reading_now_in(A.0, A.1).is_some());
     }
 }
 
