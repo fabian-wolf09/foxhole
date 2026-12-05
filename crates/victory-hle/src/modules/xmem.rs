@@ -2678,9 +2678,10 @@ mod tests {
     #[test]
     fn a_read_in_place_never_meets_the_gap_of_a_remapping() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mut pages = [0usize; 3];
-        let mut n = 3;
+        let mut pages = [0usize; 6];
+        let mut n = 6;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let (first_run, second_run) = (&pages[..3], &pages[3..]);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
             3 * PAGE,
@@ -2689,7 +2690,10 @@ mod tests {
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
-        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(a, 3, second_run.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u8>().write(1) };
+        assert_eq!(XMemMapPhysicalPages(a, 3, first_run.as_ptr()), a);
         // SAFETY: mapped read-write.
         unsafe { a.cast::<u8>().write(1) };
         let first = a as usize;
@@ -2711,18 +2715,18 @@ mod tests {
                 reads
             })
         };
-        let swapped = [pages[0], pages[2], pages[1]];
         for i in 0..2000usize {
-            // Alternating pages 1 and 2 forces an actual unmap and remap each
-            // time even with `VICTORY_MAP_KEEP_SAME`, while page 0 keeps its
-            // value (`1`).
-            let order = if i.is_multiple_of(2) { &swapped } else { &pages };
+            // Alternating two contiguous 3-page runs forces an actual unmap
+            // and remap of the whole view each time even with
+            // `VICTORY_MAP_KEEP_SAME`, while keeping the 3-page placeholder
+            // intact and page 0 holding `1`.
+            let order = if i.is_multiple_of(2) { second_run } else { first_run };
             assert_eq!(XMemMapPhysicalPages(a, 3, order.as_ptr()), a);
         }
         stop.store(true, Ordering::Relaxed);
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
-        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 
     /// A title thread that reads and writes a page of a view while other
