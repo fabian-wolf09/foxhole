@@ -1589,6 +1589,13 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// Whether a `HostHeap::mirror` call that produced a null descriptor (`!made`)
+/// failed only because of a transient allocation constraint (`only_free` or
+/// residency OOM backoff) and therefore must not be cached in `made`/`quick`.
+fn is_transient_mirror_miss(later: bool, made: bool, only_free: bool, upload_refused: bool) -> bool {
+    !later && !made && (only_free || upload_refused)
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -3752,6 +3759,18 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // If descriptor creation fell back to a null view only because of a
+            // transient free-piece miss or residency OOM backoff, leave the slot
+            // uncached (0) so future passes/draws retry once VRAM frees up.
+            let transient_miss = is_transient_mirror_miss(
+                later,
+                kept.is_some(),
+                crate::pool::only_free(),
+                crate::residency::upload_refused(),
+            );
+            if transient_miss {
+                self.made.set(index, 0);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -3760,10 +3779,10 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
-            if !later {
+            if !later && !transient_miss {
                 self.made_on_a_mirror_gone(index, &view, mirrors_gone);
             }
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, if later || transient_miss { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -7368,5 +7387,15 @@ mod bake_flip_tests {
         assert_eq!(got, pattern);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn transient_mirror_miss_is_not_cached() {
+        assert!(is_transient_mirror_miss(false, false, true, false));
+        assert!(is_transient_mirror_miss(false, false, false, true));
+        assert!(is_transient_mirror_miss(false, false, true, true));
+        assert!(!is_transient_mirror_miss(false, false, false, false));
+        assert!(!is_transient_mirror_miss(false, true, true, false));
+        assert!(!is_transient_mirror_miss(true, false, true, false));
     }
 }

@@ -2129,6 +2129,14 @@ pub(crate) fn host_waits(this: This) -> bool {
 
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
+/// Whether a failed host texture creation should permanently mark the resource
+/// as refused. Transient failures (`pool::only_free()` finding no matching free
+/// piece on a full GPU, or `residency::upload_refused()` after OOM) must stay
+/// retryable once VRAM frees up.
+fn is_permanent_refusal(only_free: bool, upload_refused: bool) -> bool {
+    !only_free && !upload_refused
+}
+
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2207,7 +2215,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if is_permanent_refusal(crate::pool::only_free(), crate::residency::upload_refused()) {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -3223,6 +3233,7 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
@@ -6066,6 +6077,38 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(twin_room(0));
         assert!(twin_room(65_535));
         assert!(!twin_room(65_536));
+    }
+    #[test]
+    fn transient_only_free_or_oom_miss_is_not_a_permanent_refusal() {
+        assert!(!is_permanent_refusal(true, false));
+        assert!(!is_permanent_refusal(false, true));
+        assert!(!is_permanent_refusal(true, true));
+        assert!(is_permanent_refusal(false, false));
+
+        #[cfg(windows)]
+        if crate::host::host().is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+            let whole = placed_bytes(&desc).unwrap();
+            // SAFETY: private allocation for test lifetime.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            let texture = texture_at(at as u64, &desc).unwrap();
+            let guard = crate::pool::only_free_pieces();
+            let first = host_copy(texture);
+            drop(guard);
+            if first.is_none() {
+                assert!(
+                    !resource(texture).host.refused.load(Relaxed),
+                    "only_free miss must not poison Resource::refused"
+                );
+                assert!(
+                    host_copy(texture).is_some(),
+                    "texture must succeed once only_free_pieces() is dropped"
+                );
+            }
+        }
     }
 }
 
