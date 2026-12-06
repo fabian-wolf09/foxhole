@@ -13,6 +13,10 @@ use crate::host::Host;
 // The root signature is made by `root_signature`, not taken from the shader:
 // under Wine `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`.
 const SOURCE: &str = r#"
+cbuffer Flags : register(b0) {
+    uint scene_srgb;
+    uint over_srgb;
+};
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -23,9 +27,20 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return c <= 0.0031308 ? lo : hi;
+}
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    if (scene_srgb != 0 && over_srgb != 0) {
+        return float4(linear_to_srgb(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    }
+    if (scene_srgb != 0) s.rgb = linear_to_srgb(s.rgb);
+    if (over_srgb != 0) o.rgb = linear_to_srgb(o.rgb);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
@@ -83,13 +98,29 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
         OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
     };
-    let param = D3D12_ROOT_PARAMETER1 {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+    let params = [
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-    };
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 2,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -109,8 +140,8 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: 1,
-                pParameters: &param,
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
                 NumStaticSamplers: 1,
                 pStaticSamplers: &sampler,
                 Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -237,6 +268,8 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            let flags = [u32::from(is_srgb(planes[0].1)), u32::from(is_srgb(planes[1].1))];
+            list.SetGraphicsRoot32BitConstants(1, 2, flags.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -255,6 +288,23 @@ impl Composer {
             list.DrawInstanced(3, 1, 0, 0);
         }
         Ok(())
+    }
+}
+
+/// Whether an SRV format is hardware-decoded from sRGB to linear on sample
+/// and therefore needs linear-to-sRGB re-encoding before writing into the
+/// UNORM swap-chain back buffer.
+pub(crate) fn is_srgb(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+}
+
+/// Output dimensions for two-plane presentation: take the larger width and
+/// height of the scene and overlay planes so a higher-resolution UI plane is
+/// not downscaled to a lower-resolution 3D scene buffer.
+pub(crate) fn output_extent(base: (u32, u32), overlay: Option<(u32, u32)>) -> (u32, u32) {
+    match overlay {
+        Some((ow, oh)) => (base.0.max(ow), base.1.max(oh)),
+        None => base,
     }
 }
 
@@ -389,5 +439,31 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_detection_and_output_extent_preserve_overlay_resolution() {
+        assert!(is_srgb(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert!(is_srgb(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
+        assert!(!is_srgb(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_srgb(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!is_srgb(DXGI_FORMAT_R10G10B10A2_UNORM));
+
+        assert_eq!(output_extent((1600, 900), None), (1600, 900));
+        assert_eq!(output_extent((1600, 900), Some((1920, 1080))), (1920, 1080));
+        assert_eq!(output_extent((3840, 2160), Some((1920, 1080))), (3840, 2160));
+    }
+
+    #[test]
+    fn composer_shaders_compile_without_wine_incompatible_intrinsics() {
+        assert!(!SOURCE.contains("isnan("));
+        assert!(!SOURCE.contains("isinf("));
+        compile(s!("vs"), s!("vs_5_1")).expect("compose vs");
+        compile(s!("ps"), s!("ps_5_1")).expect("compose ps");
     }
 }
