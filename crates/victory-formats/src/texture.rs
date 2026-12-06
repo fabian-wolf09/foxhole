@@ -809,6 +809,10 @@ impl Layout {
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         let regular = (!linear).then(|| self.row_runs(m)).flatten();
+        let regular_max = regular.as_ref().and_then(|(run_bytes, offsets)| {
+            let count = bytes / *run_bytes;
+            offsets[..count].iter().copied().max().map(|m| m / *run_bytes)
+        });
         // Irregular or unaligned views use their individual column addresses.
         let mut runs = Vec::new();
         if !linear && regular.is_none() {
@@ -832,6 +836,7 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        let body_max_offset = chunk_size.and_then(|_| body.iter().map(|r| r.0).max());
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -844,26 +849,26 @@ impl Layout {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
                     if let Some((run_bytes, offsets)) = &regular {
                         match *run_bytes {
-                            8 => regular_row::<8, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            16 => regular_row::<16, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            32 => regular_row::<32, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                            8 => regular_row::<8, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets, regular_max),
+                            16 => regular_row::<16, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets, regular_max),
+                            32 => regular_row::<32, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets, regular_max),
                             _ => unreachable!(),
                         }
                         continue;
                     }
                     match chunk_size {
                         Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row, body_max_offset)
                         }
                         Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row, body_max_offset)
                         }
                         Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row, body_max_offset)
                         }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row, None),
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row, None);
                 }
             }
         }
@@ -903,6 +908,8 @@ impl Layout {
 }
 
 /// The last run of a mip may be short. Pitched rows can start at any byte.
+/// `max_chunk` is `max(offsets[..bytes / N]) / N`, verified once per row so
+/// the inner gather/scatter loop runs without per-chunk bounds checks.
 fn regular_row<const N: usize, const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
@@ -910,19 +917,26 @@ fn regular_row<const N: usize, const DETILE: bool>(
     linear: usize,
     bytes: usize,
     offsets: &[usize],
+    max_chunk: Option<usize>,
 ) {
     let (count, tail) = (bytes / N, bytes % N);
-    if DETILE {
-        let chunks = src[tiled..].as_chunks::<N>().0;
-        let rows = dst[linear..][..bytes].as_chunks_mut::<N>().0;
-        for (out, &offset) in rows.iter_mut().zip(&offsets[..count]) {
-            *out = chunks[offset / N];
-        }
-    } else {
-        let chunks = dst[tiled..].as_chunks_mut::<N>().0;
-        let rows = src[linear..][..bytes].as_chunks::<N>().0;
-        for (input, &offset) in rows.iter().zip(&offsets[..count]) {
-            chunks[offset / N] = *input;
+    if let Some(max_chunk) = max_chunk {
+        if DETILE {
+            let chunks = src[tiled..].as_chunks::<N>().0;
+            let rows = dst[linear..][..bytes].as_chunks_mut::<N>().0;
+            assert!(max_chunk < chunks.len());
+            for (out, &offset) in rows.iter_mut().zip(&offsets[..count]) {
+                // SAFETY: `offset / N <= max_chunk < chunks.len()` checked above.
+                *out = unsafe { *chunks.get_unchecked(offset / N) };
+            }
+        } else {
+            let chunks = dst[tiled..].as_chunks_mut::<N>().0;
+            let rows = src[linear..][..bytes].as_chunks::<N>().0;
+            assert!(max_chunk < chunks.len());
+            for (input, &offset) in rows.iter().zip(&offsets[..count]) {
+                // SAFETY: `offset / N <= max_chunk < chunks.len()` checked above.
+                unsafe { *chunks.get_unchecked_mut(offset / N) = *input };
+            }
         }
     }
     if tail != 0 {
@@ -945,8 +959,8 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
+/// A row of equal runs is contiguous in linear memory. Verify the maximum
+/// tiled chunk index once per row so the inner loop has no bounds checks.
 /// Use the byte ranges for irregular runs and the last run of each row.
 fn copy_runs<const N: usize, const DETILE: bool>(
     src: &[u8],
@@ -954,22 +968,30 @@ fn copy_runs<const N: usize, const DETILE: bool>(
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
+    max_offset: Option<usize>,
 ) {
     if N == 0 {
         for &(tiled, linear, len) in runs {
             copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
         }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
-        }
-    } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+    } else if let Some(max_offset) = max_offset {
+        let max_chunk = tiled_row.checked_add(max_offset).expect("tiled offset overflow") / N;
+        if DETILE {
+            let tiled = src.as_chunks::<N>().0;
+            let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
+            assert!(max_chunk < tiled.len());
+            for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
+                // SAFETY: `offset <= max_offset`, so `(tiled_row + offset) / N <= max_chunk < tiled.len()`.
+                *out = unsafe { *tiled.get_unchecked((tiled_row + offset) / N) };
+            }
+        } else {
+            let tiled = dst.as_chunks_mut::<N>().0;
+            let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
+            assert!(max_chunk < tiled.len());
+            for (input, &(offset, ..)) in linear.iter().zip(runs) {
+                // SAFETY: `offset <= max_offset`, so `(tiled_row + offset) / N <= max_chunk < tiled.len()`.
+                unsafe { *tiled.get_unchecked_mut((tiled_row + offset) / N) = *input };
+            }
         }
     }
 }

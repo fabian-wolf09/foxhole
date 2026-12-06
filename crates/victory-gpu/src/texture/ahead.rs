@@ -31,10 +31,59 @@ const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+/// lists, as before. High-RAM hosts (>32 GiB) allow a deeper queue; hosts with
+/// `<= 32 GiB` default to 32 MiB, and host memory pressure dynamically clamps
+/// the cap further. Overridable via `VICTORY_UPLOAD_AHEAD_MB` (clamped 16..=512).
+const MOST_HIGH_RAM: u64 = 128 << 20;
+const MOST_LIMITED_RAM: u64 = 32 << 20;
+/// Bytes and textures of one submission at most. Smaller batches let each
+/// worker finish and flip newly streamed textures with lower pop-in latency.
+const BATCH: (u64, usize) = (8 << 20, 48);
+
+fn inflight_limit(override_mb: Option<u64>, limited: bool, pressured: bool, critical: bool) -> u64 {
+    let base = match override_mb {
+        Some(mb) => mb.clamp(16, 512) << 20,
+        None if limited => MOST_LIMITED_RAM,
+        None => MOST_HIGH_RAM,
+    };
+    if critical {
+        base.min(16 << 20)
+    } else if pressured {
+        base.min(32 << 20)
+    } else {
+        base
+    }
+}
+
+fn max_inflight_bytes() -> u64 {
+    static OVERRIDE_MB: OnceLock<Option<u64>> = OnceLock::new();
+    let override_mb = *OVERRIDE_MB
+        .get_or_init(|| std::env::var("VICTORY_UPLOAD_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    inflight_limit(
+        override_mb,
+        crate::residency::limited_host_ram(),
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    )
+}
+
+fn choose_worker_count(override_threads: Option<usize>, logical_cpus: usize) -> usize {
+    match override_threads {
+        Some(n) => n.clamp(1, 8),
+        None if logical_cpus >= 12 => 4,
+        None => 2,
+    }
+}
+
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let override_threads =
+            std::env::var("VICTORY_UPLOAD_AHEAD_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        choose_worker_count(override_threads, cpus)
+    })
+}
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -104,7 +153,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = max_inflight_bytes();
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -203,7 +252,8 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = worker_count();
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -236,6 +286,12 @@ impl Worker {
     }
 
     fn work(self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: lowering the background detile/copy worker's priority avoids
+        // preempting render and game threads.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -469,5 +525,29 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn inflight_limit_respects_ram_tier_override_and_pressure() {
+        assert_eq!(inflight_limit(None, false, false, false), 128 << 20);
+        assert_eq!(inflight_limit(None, true, false, false), 32 << 20);
+        assert_eq!(inflight_limit(None, false, true, false), 32 << 20);
+        assert_eq!(inflight_limit(None, false, false, true), 16 << 20);
+        assert_eq!(inflight_limit(Some(256), true, false, false), 256 << 20);
+        assert_eq!(inflight_limit(Some(256), false, true, false), 32 << 20);
+        assert_eq!(inflight_limit(Some(256), false, false, true), 16 << 20);
+        assert_eq!(inflight_limit(Some(4), false, false, false), 16 << 20);
+        assert_eq!(inflight_limit(Some(2048), false, false, false), 512 << 20);
+    }
+
+    #[test]
+    fn worker_count_scales_with_cpus_and_clamps_override() {
+        assert_eq!(choose_worker_count(None, 4), 2);
+        assert_eq!(choose_worker_count(None, 8), 2);
+        assert_eq!(choose_worker_count(None, 12), 4);
+        assert_eq!(choose_worker_count(None, 16), 4);
+        assert_eq!(choose_worker_count(Some(0), 16), 1);
+        assert_eq!(choose_worker_count(Some(3), 4), 3);
+        assert_eq!(choose_worker_count(Some(32), 64), 8);
     }
 }

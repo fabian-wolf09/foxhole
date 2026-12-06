@@ -2472,30 +2472,61 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
     };
-    let n = title.len();
+    let zero = _mm256_setzero_si256();
+    let (tp, hp, n) = (title.as_ptr(), held.as_ptr(), title.len());
     let mut i = 0;
     while i + 256 <= n {
-        let mut differ = 0u64;
-        for k in 0..8 {
-            // SAFETY: inside both slices (`i + 256 <= n`).
-            let same = unsafe {
-                _mm256_cmpeq_epi32(
-                    _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()),
-                    _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()),
-                )
-            };
-            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
-        }
-        while differ != 0 {
-            let first = differ.trailing_zeros();
-            let count = (differ >> first).trailing_ones();
-            push(i + 4 * first as usize, 4 * count as usize);
-            if first + count >= 64 {
-                break;
+        // SAFETY: `i + 256 <= n` in both slices.
+        unsafe {
+            let d0 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i).cast()), _mm256_loadu_si256(hp.add(i).cast()));
+            let d1 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 32).cast()), _mm256_loadu_si256(hp.add(i + 32).cast()));
+            let d2 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 64).cast()), _mm256_loadu_si256(hp.add(i + 64).cast()));
+            let d3 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 96).cast()), _mm256_loadu_si256(hp.add(i + 96).cast()));
+            let d4 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 128).cast()), _mm256_loadu_si256(hp.add(i + 128).cast()));
+            let d5 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 160).cast()), _mm256_loadu_si256(hp.add(i + 160).cast()));
+            let d6 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 192).cast()), _mm256_loadu_si256(hp.add(i + 192).cast()));
+            let d7 = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i + 224).cast()), _mm256_loadu_si256(hp.add(i + 224).cast()));
+            let lo = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+            let hi = _mm256_or_si256(_mm256_or_si256(d4, d5), _mm256_or_si256(d6, d7));
+            let any = _mm256_or_si256(lo, hi);
+            if _mm256_testz_si256(any, any) == 0 {
+                let mut differ = 0u64;
+                for (k, d) in [d0, d1, d2, d3, d4, d5, d6, d7].into_iter().enumerate() {
+                    let same = _mm256_cmpeq_epi32(d, zero);
+                    differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
+                }
+                while differ != 0 {
+                    let first = differ.trailing_zeros();
+                    let count = (differ >> first).trailing_ones();
+                    push(i + 4 * first as usize, 4 * count as usize);
+                    if first + count >= 64 {
+                        break;
+                    }
+                    differ &= u64::MAX << (first + count);
+                }
             }
-            differ &= u64::MAX << (first + count);
         }
         i += 256;
+    }
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` in both slices.
+        unsafe {
+            let d = _mm256_xor_si256(_mm256_loadu_si256(tp.add(i).cast()), _mm256_loadu_si256(hp.add(i).cast()));
+            if _mm256_testz_si256(d, d) == 0 {
+                let same = _mm256_cmpeq_epi32(d, zero);
+                let mut differ = (!_mm256_movemask_ps(_mm256_castsi256_ps(same))) as u8;
+                while differ != 0 {
+                    let first = differ.trailing_zeros();
+                    let count = (differ >> first).trailing_ones();
+                    push(i + 4 * first as usize, 4 * count as usize);
+                    if first + count >= 8 {
+                        break;
+                    }
+                    differ &= u8::MAX << (first + count);
+                }
+            }
+        }
+        i += 32;
     }
     while i + 4 <= n {
         if title[i..i + 4] != held[i..i + 4] {
@@ -2786,6 +2817,18 @@ mod merge_tests {
                 }
             }
             assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "round {round}");
+        }
+        // Boundary lengths exercising 256-byte fast-skip, 32-byte tail, and 4-byte tail.
+        for n in [0usize, 4, 28, 32, 36, 252, 256, 260, 288, 512, 4096] {
+            let was: Vec<u8> = (0..n).map(|i| (i * 17 + 3) as u8).collect();
+            assert!(word_runs(0x1000, &was, &was).is_empty(), "equal len {n}");
+            for at in [0usize, 3, 28, 32, 252, 256, n.saturating_sub(1)] {
+                if at < n {
+                    let mut now = was.clone();
+                    now[at] ^= 0x5A;
+                    assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "len {n} at {at}");
+                }
+            }
         }
     }
 

@@ -741,11 +741,115 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed: 8-lane
+/// hardware AES-NI (`_mm_aesenc_si128`, 128 bytes/iteration) where available,
+/// falling back to four lanes of folded multiplications over 64 bytes at a
+/// time. (Not a cryptographic one, which took 0.27 ms a megabyte, four times
+/// the detiling it was to spare; nobody makes up textures to collide, and
+/// digests are never persisted across processes.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: AES-NI support was verified above.
+        return unsafe { digest_aesni(bytes) };
+    }
+    digest_scalar(bytes)
+}
+
+/// 8-lane hardware AES-NI 128-bit digest (128 bytes/iter, saturating memory
+/// bandwidth on all AES-NI x86_64 CPUs while remaining MSRV 1.88 compatible).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn digest_aesni(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+
+    // Distinct non-zero 128-bit initial states per lane so block permutations
+    // and lane swaps never cancel.
+    const SEEDS: [(u64, u64); 8] = [
+        (0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db),
+        (0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3),
+        (0x1d8e_4e27_c47d_124f, 0xeb44_acca_b455_d165),
+        (0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f),
+        (0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb),
+        (0xd6e8_feb8_6659_fd93, 0xa5a3_564e_27f8_862d),
+        (0x3c79_ac49_2ba7_b653, 0x1c69_b3f7_4ac4_ae35),
+        (0x517c_c1b7_2722_0a95, 0x2545_f491_4f6c_dd1d),
+    ];
+
+    // SAFETY: AES-NI and SSE2 are guaranteed; all pointer loads stay within `bytes`.
+    unsafe {
+        let keys = [
+            _mm_set_epi64x(SEEDS[0].1 as i64, SEEDS[0].0 as i64),
+            _mm_set_epi64x(SEEDS[1].1 as i64, SEEDS[1].0 as i64),
+            _mm_set_epi64x(SEEDS[2].1 as i64, SEEDS[2].0 as i64),
+            _mm_set_epi64x(SEEDS[3].1 as i64, SEEDS[3].0 as i64),
+            _mm_set_epi64x(SEEDS[4].1 as i64, SEEDS[4].0 as i64),
+            _mm_set_epi64x(SEEDS[5].1 as i64, SEEDS[5].0 as i64),
+            _mm_set_epi64x(SEEDS[6].1 as i64, SEEDS[6].0 as i64),
+            _mm_set_epi64x(SEEDS[7].1 as i64, SEEDS[7].0 as i64),
+        ];
+        let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = keys;
+
+        let mut ptr = bytes.as_ptr();
+        let mut left = bytes.len();
+        while left >= 128 {
+            s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(ptr.cast()));
+            s1 = _mm_aesenc_si128(s1, _mm_loadu_si128(ptr.add(16).cast()));
+            s2 = _mm_aesenc_si128(s2, _mm_loadu_si128(ptr.add(32).cast()));
+            s3 = _mm_aesenc_si128(s3, _mm_loadu_si128(ptr.add(48).cast()));
+            s4 = _mm_aesenc_si128(s4, _mm_loadu_si128(ptr.add(64).cast()));
+            s5 = _mm_aesenc_si128(s5, _mm_loadu_si128(ptr.add(80).cast()));
+            s6 = _mm_aesenc_si128(s6, _mm_loadu_si128(ptr.add(96).cast()));
+            s7 = _mm_aesenc_si128(s7, _mm_loadu_si128(ptr.add(112).cast()));
+            ptr = ptr.add(128);
+            left -= 128;
+        }
+
+        let mut lanes = [s0, s1, s2, s3, s4, s5, s6, s7];
+        let mut lane = 0usize;
+        while left >= 16 {
+            lanes[lane] = _mm_aesenc_si128(lanes[lane], _mm_loadu_si128(ptr.cast()));
+            ptr = ptr.add(16);
+            left -= 16;
+            lane += 1;
+        }
+        if left > 0 {
+            let mut tail = [0u8; 16];
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), left);
+            lanes[lane] = _mm_aesenc_si128(lanes[lane], _mm_loadu_si128(tail.as_ptr().cast()));
+        }
+
+        let len = bytes.len() as u64;
+        let len_key = _mm_set_epi64x(
+            len.wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64,
+            len as i64,
+        );
+        // Two parallel AESENC rounds per lane guarantee full 16-byte diffusion
+        // inside every lane before cross-lane folding, eliminating single-column
+        // cancellations between lanes at adjacent stripes.
+        for acc in &mut lanes {
+            *acc = _mm_aesenc_si128(*acc, len_key);
+        }
+        for (i, acc) in lanes.iter_mut().enumerate() {
+            *acc = _mm_aesenc_si128(*acc, keys[(i + 3) & 7]);
+        }
+        let f0 = _mm_aesenc_si128(lanes[0], _mm_aesenc_si128(lanes[4], keys[0]));
+        let f1 = _mm_aesenc_si128(lanes[1], _mm_aesenc_si128(lanes[5], keys[1]));
+        let f2 = _mm_aesenc_si128(lanes[2], _mm_aesenc_si128(lanes[6], keys[2]));
+        let f3 = _mm_aesenc_si128(lanes[3], _mm_aesenc_si128(lanes[7], keys[3]));
+        let g0 = _mm_aesenc_si128(f0, _mm_aesenc_si128(f2, keys[4]));
+        let g1 = _mm_aesenc_si128(f1, _mm_aesenc_si128(f3, keys[5]));
+        let mut h = _mm_aesenc_si128(g0, _mm_aesenc_si128(g1, keys[6]));
+        h = _mm_aesenc_si128(h, len_key);
+        h = _mm_aesenc_si128(h, keys[7]);
+
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(out.as_mut_ptr().cast(), h);
+        Digest(u128::from_le_bytes(out))
+    }
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -2528,30 +2632,40 @@ mod allocation_costs {
     /// among them.
     #[test]
     fn a_digest_tells_bytes_apart() {
-        use super::digest;
-        let zeros = [0u8; 400];
-        let mut seen: Vec<super::Digest> = (0..400).map(|n| digest(&zeros[..n])).collect();
-        for at in 0..400 {
-            for value in [1u8, 0x80, 0xff] {
-                let mut bytes = zeros;
-                bytes[at] = value;
-                seen.push(digest(&bytes));
+        use super::{Digest, digest, digest_scalar};
+        let check = |f: fn(&[u8]) -> Digest| {
+            let zeros = [0u8; 600];
+            let mut seen: Vec<Digest> = (0..600).map(|n| f(&zeros[..n])).collect();
+            for at in 0..600 {
+                for value in [1u8, 0x80, 0xff] {
+                    let mut bytes = zeros;
+                    bytes[at] = value;
+                    seen.push(f(&bytes));
+                }
             }
-        }
-        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
-        for at in 0..399 {
-            let mut bytes = text.clone();
-            bytes.swap(at, at + 1);
-            if bytes != text {
-                seen.push(digest(&bytes));
+            let text: Vec<u8> = (0..600u32).map(|i| ((i * 37) >> 2) as u8).collect();
+            for at in 0..599 {
+                let mut bytes = text.clone();
+                bytes.swap(at, at + 1);
+                if bytes != text {
+                    seen.push(f(&bytes));
+                }
             }
-        }
-        seen.push(digest(&text));
-        let n = seen.len();
-        seen.sort_unstable_by_key(|d| d.0);
-        seen.dedup();
-        assert_eq!(seen.len(), n);
-        assert_eq!(digest(&text), digest(&text.clone()));
+            // Swap two 16-byte blocks separated by a full 128-byte stripe.
+            let mut swapped = text.clone();
+            for i in 0..16 {
+                swapped.swap(i, i + 128);
+            }
+            seen.push(f(&swapped));
+            seen.push(f(&text));
+            let n = seen.len();
+            seen.sort_unstable_by_key(|d| d.0);
+            seen.dedup();
+            assert_eq!(seen.len(), n);
+            assert_eq!(f(&text), f(&text.clone()));
+        };
+        check(digest);
+        check(digest_scalar);
     }
 
     /// What a texture met for the first time costs, by step, in

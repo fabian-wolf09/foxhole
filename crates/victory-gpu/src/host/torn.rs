@@ -216,24 +216,58 @@ fn hash_plain(bytes: &[u8]) -> u32 {
 #[target_feature(enable = "avx2")]
 fn hash_avx2(bytes: &[u8]) -> u32 {
     use std::arch::x86_64::*;
+    macro_rules! step_v {
+        ($h:expr, $v:expr, $mul:expr) => {{
+            let x = _mm256_mullo_epi32(_mm256_xor_si256($h, $v), $mul);
+            let turned = _mm256_shuffle_epi32::<0b00_11_10_01>(x);
+            _mm256_xor_si256(turned, _mm256_srli_epi32::<15>(x))
+        }};
+    }
     let mut parts = seeds();
-    let rows = bytes.chunks_exact(1024);
-    let rest = rows.remainder();
-    let mul = _mm256_setr_epi32(
-        MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32, MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
-    );
-    let state = parts.as_mut_ptr().cast::<__m256i>();
-    for row in rows {
-        let from = row.as_ptr().cast::<__m256i>();
-        for k in 0..32 {
-            // SAFETY: two threads' hashes of 16 bytes each, and their 32 of
-            // the row's 1,024 bytes.
+    let row_count = bytes.len() / 1024;
+    let rest = &bytes[row_count * 1024..];
+    if row_count > 0 {
+        let mul = _mm256_setr_epi32(
+            MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+            MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+        );
+        let state = parts.as_mut_ptr().cast::<__m256i>();
+        let base = bytes.as_ptr().cast::<__m256i>();
+        // Strip-mine 8 YMM state vectors (16 lanes = 256 bytes/row) at a time
+        // so `h0..h7` stay resident in YMM registers across all rows instead
+        // of reloading and storing `parts` to stack on every 1 KiB row.
+        for group in (0..32usize).step_by(8) {
+            // SAFETY: `group + 7 < 32` (1,024 bytes in `parts`), and for every
+            // `row < row_count`, `row * 32 + group + 7 < row_count * 32` inside `bytes`.
             unsafe {
-                let h = _mm256_xor_si256(_mm256_loadu_si256(state.add(k)), _mm256_loadu_si256(from.add(k)));
-                let x = _mm256_mullo_epi32(h, mul);
-                // y, z, w, x of each.
-                let turned = _mm256_shuffle_epi32::<0b00_11_10_01>(x);
-                _mm256_storeu_si256(state.add(k), _mm256_xor_si256(turned, _mm256_srli_epi32::<15>(x)));
+                let mut h0 = _mm256_loadu_si256(state.add(group));
+                let mut h1 = _mm256_loadu_si256(state.add(group + 1));
+                let mut h2 = _mm256_loadu_si256(state.add(group + 2));
+                let mut h3 = _mm256_loadu_si256(state.add(group + 3));
+                let mut h4 = _mm256_loadu_si256(state.add(group + 4));
+                let mut h5 = _mm256_loadu_si256(state.add(group + 5));
+                let mut h6 = _mm256_loadu_si256(state.add(group + 6));
+                let mut h7 = _mm256_loadu_si256(state.add(group + 7));
+                let mut from = base.add(group);
+                for _ in 0..row_count {
+                    h0 = step_v!(h0, _mm256_loadu_si256(from), mul);
+                    h1 = step_v!(h1, _mm256_loadu_si256(from.add(1)), mul);
+                    h2 = step_v!(h2, _mm256_loadu_si256(from.add(2)), mul);
+                    h3 = step_v!(h3, _mm256_loadu_si256(from.add(3)), mul);
+                    h4 = step_v!(h4, _mm256_loadu_si256(from.add(4)), mul);
+                    h5 = step_v!(h5, _mm256_loadu_si256(from.add(5)), mul);
+                    h6 = step_v!(h6, _mm256_loadu_si256(from.add(6)), mul);
+                    h7 = step_v!(h7, _mm256_loadu_si256(from.add(7)), mul);
+                    from = from.add(32);
+                }
+                _mm256_storeu_si256(state.add(group), h0);
+                _mm256_storeu_si256(state.add(group + 1), h1);
+                _mm256_storeu_si256(state.add(group + 2), h2);
+                _mm256_storeu_si256(state.add(group + 3), h3);
+                _mm256_storeu_si256(state.add(group + 4), h4);
+                _mm256_storeu_si256(state.add(group + 5), h5);
+                _mm256_storeu_si256(state.add(group + 6), h6);
+                _mm256_storeu_si256(state.add(group + 7), h7);
             }
         }
     }

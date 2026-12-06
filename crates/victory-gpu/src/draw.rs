@@ -1061,14 +1061,30 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+/// Tighter recheck cadence (`VICTORY_RECHECK_FAST=1`, off by default) for
+/// faster detection of textures whose pages stream in without a notice.
+const RECHECK_FRAMES_FAST: [u64; 5] = [2, 6, 16, 40, 120];
 
-fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool) -> Option<(u8, u64)> {
+fn recheck_schedule() -> &'static [u64; 5] {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FAST.get_or_init(|| std::env::var_os("VICTORY_RECHECK_FAST").is_some_and(|v| v != "0")) {
+        &RECHECK_FRAMES_FAST
+    } else {
+        &RECHECK_FRAMES
+    }
+}
+
+fn next_texture_recheck_with(schedule: &[u64; 5], unchanged_looks: u8, changed_in_place: bool) -> Option<(u8, u64)> {
     let next = usize::from(unchanged_looks) + 1;
-    if let Some(&wait) = RECHECK_FRAMES.get(next) {
+    if let Some(&wait) = schedule.get(next) {
         Some((next as u8, wait))
     } else {
-        changed_in_place.then_some((unchanged_looks, RECHECK_FRAMES[RECHECK_FRAMES.len() - 1]))
+        changed_in_place.then_some((unchanged_looks, schedule[schedule.len() - 1]))
     }
+}
+
+fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool) -> Option<(u8, u64)> {
+    next_texture_recheck_with(recheck_schedule(), unchanged_looks, changed_in_place)
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -3350,7 +3366,7 @@ impl State {
             // title paints all the time through another view of their pages
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
-            let mut again_in = RECHECK_FRAMES[0];
+            let mut again_in = recheck_schedule()[0];
             let mut changed_in_place = false;
             if let Some(mut checked) = host.texture_slot_checked(index, write) {
                 let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
@@ -6088,20 +6104,30 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_texture_recheck, staging_budget_per_frame};
+    use super::{
+        RECHECK_FRAMES, RECHECK_FRAMES_FAST, next_texture_recheck, next_texture_recheck_with, staging_budget_per_frame,
+    };
 
     #[test]
     fn only_previously_changed_textures_keep_the_final_recheck_interval() {
         for changed in [false, true] {
-            assert_eq!(next_texture_recheck(0, changed), Some((1, 12)));
-            assert_eq!(next_texture_recheck(1, changed), Some((2, 40)));
-            assert_eq!(next_texture_recheck(2, changed), Some((3, 120)));
-            assert_eq!(next_texture_recheck(3, changed), Some((4, 400)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES, 0, changed), Some((1, 12)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES, 1, changed), Some((2, 40)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES, 2, changed), Some((3, 120)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES, 3, changed), Some((4, 400)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES_FAST, 0, changed), Some((1, 6)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES_FAST, 1, changed), Some((2, 16)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES_FAST, 2, changed), Some((3, 40)));
+            assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES_FAST, 3, changed), Some((4, 120)));
         }
-        assert_eq!(next_texture_recheck(4, false), None);
-        let (looks, wait) = next_texture_recheck(4, true).unwrap();
+        assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES, 4, false), None);
+        let (looks, wait) = next_texture_recheck_with(&RECHECK_FRAMES, 4, true).unwrap();
         assert_eq!((looks, wait), (4, 400));
-        assert_eq!(next_texture_recheck(looks, true), Some((4, 400)));
+        assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES, looks, true), Some((4, 400)));
+
+        assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES_FAST, 4, false), None);
+        assert_eq!(next_texture_recheck_with(&RECHECK_FRAMES_FAST, 4, true), Some((4, 120)));
+        assert_eq!(next_texture_recheck(4, false), None);
     }
 
     #[test]
