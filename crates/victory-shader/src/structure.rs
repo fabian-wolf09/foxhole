@@ -68,6 +68,7 @@ pub struct Bools {
 
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type Set<T> = HashSet<T, BuildHasherDefault<Fx>>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
@@ -143,14 +144,14 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (mut seen, mut var_set, mut vars, mut stack) =
+            (Set::default(), Set::default(), Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if var_set.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -332,9 +333,26 @@ impl Bools {
         found
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    /// Whether `a` implies `b` (`a ∧ ¬b == false`) without allocating BDD nodes.
+    fn implies(&self, a: Bool, b: Bool) -> bool {
+        fn check(bools: &Bools, a: Bool, b: Bool, memo: &mut Map<(Bool, Bool), bool>) -> bool {
+            if a == Bool::FALSE || b == Bool::TRUE || a == b {
+                return true;
+            }
+            if a == Bool::TRUE || b == Bool::FALSE {
+                return false;
+            }
+            if let Some(&res) = memo.get(&(a, b)) {
+                return res;
+            }
+            let v = bools.nodes[a.0 as usize].0.min(bools.nodes[b.0 as usize].0);
+            let (a0, a1) = bools.split(a, v);
+            let (b0, b1) = bools.split(b, v);
+            let res = check(bools, a0, b0, memo) && check(bools, a1, b1, memo);
+            memo.insert((a, b), res);
+            res
+        }
+        check(self, a, b, &mut Map::default())
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -358,37 +376,140 @@ impl Bools {
         r
     }
 
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
-        let (bv, lo, hi) = self.nodes[b.0 as usize];
-        if bv == TERMINAL || bv > v {
-            return b;
+    /// Computes every variable `v` that `known` forces to a constant (`known ⇒ x_v`
+    /// or `known ⇒ ¬x_v`) in a single DFS over `known`.
+    fn forced_vars(&self, known: Bool) -> Forced {
+        if known == Bool::TRUE {
+            return Forced::Empty;
         }
-        if bv == v {
-            return if value { hi } else { lo };
+        if known == Bool::FALSE {
+            return Forced::AllTrue;
+        }
+        // In a reduced ROBDD, every non-FALSE node reaches TRUE. A variable `v`
+        // appearing in `known` is never skipped on any path from `known` to TRUE
+        // iff no non-FALSE edge `(u -> c)` with `top(u) < v` jumps past `v`
+        // (`top(c) > v`). Then `known ⇒ x_v` iff every reachable `v`-node has
+        // `lo == FALSE`, and `known ⇒ ¬x_v` iff every reachable `v`-node has
+        // `hi == FALSE`.
+        struct VarInfo {
+            max_child_top: u32,
+            all_lo_false: bool,
+            all_hi_false: bool,
+        }
+        let mut seen = Set::default();
+        let mut info: Map<u32, VarInfo> = Map::default();
+        let mut stack = vec![known];
+        while let Some(u) = stack.pop() {
+            let (v, lo, hi) = self.nodes[u.0 as usize];
+            if v == TERMINAL || !seen.insert(u) {
+                continue;
+            }
+            let mut max_child = 0u32;
+            if lo != Bool::FALSE {
+                max_child = max_child.max(self.nodes[lo.0 as usize].0);
+                stack.push(lo);
+            }
+            if hi != Bool::FALSE {
+                max_child = max_child.max(self.nodes[hi.0 as usize].0);
+                stack.push(hi);
+            }
+            info.entry(v)
+                .and_modify(|e| {
+                    e.max_child_top = e.max_child_top.max(max_child);
+                    e.all_lo_false &= lo == Bool::FALSE;
+                    e.all_hi_false &= hi == Bool::FALSE;
+                })
+                .or_insert(VarInfo {
+                    max_child_top: max_child,
+                    all_lo_false: lo == Bool::FALSE,
+                    all_hi_false: hi == Bool::FALSE,
+                });
+        }
+        let mut vs: Vec<u32> = info.keys().copied().collect();
+        vs.sort_unstable();
+        let mut forced: Map<u32, bool> = Map::default();
+        let mut max_forced = 0u32;
+        let mut running_max = 0u32;
+        for v in vs {
+            let vi = &info[&v];
+            if running_max <= v {
+                if vi.all_lo_false {
+                    forced.insert(v, true);
+                    max_forced = v;
+                } else if vi.all_hi_false {
+                    forced.insert(v, false);
+                    max_forced = v;
+                }
+            }
+            running_max = running_max.max(vi.max_child_top);
+        }
+        if forced.is_empty() {
+            Forced::Empty
+        } else {
+            Forced::Vars(forced, max_forced)
+        }
+    }
+
+    fn restrict_many(
+        &mut self,
+        b: Bool,
+        forced: &Map<u32, bool>,
+        max_forced: u32,
+        memo: &mut Map<Bool, Bool>,
+    ) -> Bool {
+        let (bv, lo, hi) = self.nodes[b.0 as usize];
+        if bv == TERMINAL || bv > max_forced {
+            return b;
         }
         if let Some(&r) = memo.get(&b) {
             return r;
         }
-        let l = self.restrict(lo, v, value, memo);
-        let h = self.restrict(hi, v, value, memo);
-        let r = self.mk(bv, l, h);
+        let r = if let Some(&value) = forced.get(&bv) {
+            self.restrict_many(if value { hi } else { lo }, forced, max_forced, memo)
+        } else {
+            let l = self.restrict_many(lo, forced, max_forced, memo);
+            let h = self.restrict_many(hi, forced, max_forced, memo);
+            self.mk(bv, l, h)
+        };
         memo.insert(b, r);
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
-            } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+    /// `b` simplified under precomputed forced assignments `forced`.
+    fn given_with(&mut self, b: Bool, forced: &Forced) -> Bool {
+        if self.nodes[b.0 as usize].0 == TERMINAL {
+            return b;
+        }
+        match forced {
+            Forced::Empty => b,
+            Forced::AllTrue => {
+                let mut cur = b;
+                while self.nodes[cur.0 as usize].0 != TERMINAL {
+                    cur = self.nodes[cur.0 as usize].2;
+                }
+                cur
+            }
+            Forced::Vars(map, max_forced) => {
+                self.restrict_many(b, map, *max_forced, &mut Map::default())
             }
         }
-        b
     }
+
+    /// `b` with each atom that `known` decides replaced by its value.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if self.nodes[b.0 as usize].0 == TERMINAL {
+            return b;
+        }
+        let forced = self.forced_vars(known);
+        self.given_with(b, &forced)
+    }
+}
+
+/// Precomputed forced variable assignments implied by a `known` BDD.
+enum Forced {
+    Empty,
+    AllTrue,
+    Vars(Map<u32, bool>, u32),
 }
 
 /// How a lane leaves a block.
@@ -826,36 +947,37 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
-        let guards = blocks
-            .iter()
-            .enumerate()
-            .map(|(n, block)| {
-                // Reachability is fixed within the block. Vector instructions
-                // with the same EXEC therefore need the same guard.
-                let mut last_guard = None;
-                block
-                    .insts
-                    .iter()
-                    .zip(&execs[n])
-                    .map(|(inst, exec)| match (exec, &inst.fields) {
-                        (None, _)
-                        | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
-                            None
-                        }
-                        (&Some(e), _) => {
-                            if let Some((prev, guard)) = last_guard
-                                && prev == e
-                            {
-                                return guard;
-                            }
-                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+        let mut block_forced: Vec<Option<Forced>> = (0..blocks.len()).map(|_| None).collect();
+        let mut guards = Vec::with_capacity(blocks.len());
+        for (n, block) in blocks.iter().enumerate() {
+            // Reachability is fixed within the block. Vector instructions
+            // with the same EXEC therefore need the same guard.
+            let mut last_guard = None;
+            let mut block_guards = Vec::with_capacity(block.insts.len());
+            for (inst, exec) in block.insts.iter().zip(&execs[n]) {
+                let g = match (exec, &inst.fields) {
+                    (None, _)
+                    | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => None,
+                    (&Some(e), _) => {
+                        if let Some((prev, guard)) = last_guard
+                            && prev == e
+                        {
+                            guard
+                        } else {
+                            let guard = (!b.implies(cond[n], e)).then(|| {
+                                let forced = block_forced[n]
+                                    .get_or_insert_with(|| b.forced_vars(cond[n]));
+                                b.given_with(e, forced)
+                            });
                             last_guard = Some((e, guard));
                             guard
                         }
-                    })
-                    .collect()
-            })
-            .collect();
+                    }
+                };
+                block_guards.push(g);
+            }
+            guards.push(block_guards);
+        }
         let exits = blocks
             .iter()
             .enumerate()
@@ -863,11 +985,15 @@ impl<'a> Lanes<'a> {
                 Exit::Jump(t) => LaneExit::Jump(t),
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
-                Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
-                    taken,
-                    not_taken,
-                },
+                Exit::Branch { taken, not_taken } => {
+                    let forced =
+                        block_forced[n].get_or_insert_with(|| b.forced_vars(cond[n]));
+                    LaneExit::Branch {
+                        when: b.given_with(self.when[n].unwrap_or(Bool::FALSE), forced),
+                        taken,
+                        not_taken,
+                    }
+                }
             })
             .collect();
         if self.b.overflow {
@@ -1496,6 +1622,7 @@ impl<'a> Lanes<'a> {
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
         }
+        let mut forget_memo = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -1505,7 +1632,8 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        forget_memo.clear();
+                        e = self.b.forget(e, i, &mut forget_memo);
                     }
                     c = self.b.or(c, e);
                 }
@@ -2113,5 +2241,93 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn fast_implies_and_given_match_reference_robdd_semantics() {
+        let mut b = Bools::new();
+        let a: Vec<Bool> = (0..5)
+            .map(|i| b.atom(Atom::Lane(Value(i)), i as usize))
+            .collect();
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        pool.extend_from_slice(&a);
+        for &x in &a {
+            let nx = b.not(x);
+            pool.push(nx);
+        }
+        // Build rich combinations: conjunctions, disjunctions, xors, diamonds, skipped vars.
+        let c01 = b.and(a[0], a[1]);
+        let na2 = b.not(a[2]);
+        let c01n2 = b.and(c01, na2);
+        let d13 = b.or(a[1], a[3]);
+        let c0_d13 = b.and(a[0], d13);
+        let c0_d13_4 = b.and(c0_d13, a[4]);
+        let xor02 = b.xor(a[0], a[2]);
+        let ite124 = b.ite(a[1], a[2], a[4]);
+        let na3 = b.not(a[3]);
+        let a1_na3 = b.and(a[1], na3);
+        let skip_v2 = b.and(a[0], a1_na3);
+        let na0 = b.not(a[0]);
+        let a0_a3 = b.and(a[0], a[3]);
+        let na0_a3 = b.and(na0, a[3]);
+        let diamond = b.or(a0_a3, na0_a3);
+        let or02 = b.or(a[0], a[2]);
+        let orn24 = b.or(na2, a[4]);
+        let mix = b.and(or02, orn24);
+        pool.extend([
+            c01, c01n2, d13, c0_d13, c0_d13_4, xor02, ite124, skip_v2, diamond, mix,
+        ]);
+
+        // Evaluate a BDD on a 5-bit truth assignment.
+        let eval = |bools: &Bools, mut node: Bool, bits: u32| -> bool {
+            while let Some((Atom::Lane(Value(i)), lo, hi)) = bools.node(node) {
+                node = if (bits >> i) & 1 != 0 { hi } else { lo };
+            }
+            node == Bool::TRUE
+        };
+
+        // Check `implies` against exact truth table for all pairs, and confirm zero nodes added.
+        let before_nodes = b.nodes.len();
+        for &x in &pool {
+            for &y in &pool {
+                let truth = (0..32u32).all(|bits| !eval(&b, x, bits) || eval(&b, y, bits));
+                assert_eq!(b.implies(x, y), truth, "implies({x:?}, {y:?})");
+            }
+        }
+        assert_eq!(b.nodes.len(), before_nodes, "implies allocates zero BDD nodes");
+
+        // Check `given` against brute-force per-variable restrict over all pairs.
+        for &f in &pool {
+            for &known in &pool {
+                let got = b.given(f, known);
+                // Compute forced vars directly from truth table of `known`
+                // (for `known == FALSE`, every var is implied true).
+                let mut ref_bits_forced: Vec<(u32, bool)> = Vec::new();
+                for v in 0..5u32 {
+                    let all_true = (0..32u32).all(|bits| !eval(&b, known, bits) || ((bits >> v) & 1 != 0));
+                    let all_false = (0..32u32).all(|bits| !eval(&b, known, bits) || ((bits >> v) & 1 == 0));
+                    if all_true {
+                        ref_bits_forced.push((v, true));
+                    } else if all_false {
+                        ref_bits_forced.push((v, false));
+                    }
+                }
+                for bits in 0..32u32 {
+                    let mut forced_bits = bits;
+                    for &(v, val) in &ref_bits_forced {
+                        if val {
+                            forced_bits |= 1 << v;
+                        } else {
+                            forced_bits &= !(1 << v);
+                        }
+                    }
+                    assert_eq!(
+                        eval(&b, got, bits),
+                        eval(&b, f, forced_bits),
+                        "given({f:?}, {known:?}) at bits={bits:#b}"
+                    );
+                }
+            }
+        }
     }
 }

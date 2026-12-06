@@ -244,37 +244,69 @@ impl GraphicsState {
         }
     }
 
-    /// Everything the state holds, as text: part of a pipeline's name in
-    /// the library and of the key a title pipeline is started early by.
-    pub(crate) fn describe(&self) -> String {
-        let inputs: Vec<String> = self
-            .inputs
-            .iter()
-            .zip(&self.names)
-            .map(|(e, name)| {
-                format!(
-                    "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
-                )
-            })
-            .collect();
+    /// Writes the canonical text description of all state fields to `out`.
+    fn write_describe(&self, out: &mut impl std::fmt::Write) {
+        use std::fmt::Write as _;
         let bounds = if self.depth_bounds {
             " depth-bounds"
         } else {
             ""
         };
-        format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
-            self.blend,
-            self.sample_mask,
-            self.rasterizer,
-            self.depth,
+        let _ = write!(
+            out,
+            "{:?} {} {:?} {:?}{bounds} [",
+            self.blend, self.sample_mask, self.rasterizer, self.depth
+        );
+        if !self.inputs.is_empty() {
+            let mut elem = String::with_capacity(64);
+            for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
+                if i > 0 {
+                    let _ = out.write_str(", ");
+                }
+                elem.clear();
+                let _ = write!(
+                    elem,
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
+                );
+                let _ = write!(out, "{elem:?}");
+            }
+        }
+        let _ = write!(
+            out,
+            "] {} {} {:?} {} {:?}",
             self.strip_cut.0,
             self.topology.0,
             self.targets,
             self.depth_format.0,
             self.samples
-        )
+        );
+    }
+
+    /// Everything the state holds, as text: part of a pipeline's name in
+    /// the library and of the key a title pipeline is started early by.
+    pub(crate) fn describe(&self) -> String {
+        let mut out = String::with_capacity(512);
+        self.write_describe(&mut out);
+        out
+    }
+
+    /// Streams the byte-exact output of [`Self::describe`] directly into
+    /// `hasher` without allocating the full formatted description string.
+    pub(crate) fn hash_description(&self, hasher: &mut blake3::Hasher) {
+        struct HashWriter<'a>(&'a mut blake3::Hasher);
+        impl std::fmt::Write for HashWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.update(s.as_bytes());
+                Ok(())
+            }
+        }
+        self.write_describe(&mut HashWriter(hasher));
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -475,7 +507,7 @@ pub(crate) struct Launch {
 /// How [`Launch::plain`] is made.
 struct Recipe {
     root: ID3D12RootSignature,
-    root_blob: Vec<u8>,
+    root_blob: std::sync::Arc<[u8]>,
     ms: Arc<Shader>,
     ps: Option<Arc<Shader>>,
     state: MeshState,
@@ -499,7 +531,7 @@ impl Launch {
                     })
                 };
                 let (ms, ps) = (code(&r.ms), r.ps.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), code));
-                let name = super::library::name("mesh payload", &r.root_blob, &[&code_bytes(&ms), &code_bytes(&ps)], &r.describe);
+                let name = super::library::name("mesh payload", &r.root_blob, &[code_bytes(&ms), code_bytes(&ps)], &r.describe);
                 let none = D3D12_SHADER_BYTECODE::default();
                 match mesh_pipeline(&host.device, &r.root, none, ms, ps, &r.state, r.depth_bounds, &name) {
                     Ok(pso) => {
@@ -605,18 +637,7 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = aniso_point_mip_supported(&host.device);
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -858,17 +879,18 @@ impl HostPipeline {
             let mesh_state = MeshState::of(g);
             let make = |launched: bool| {
                 let amplification = if launched { crate::launch::code() } else { D3D12_SHADER_BYTECODE::default() };
+                let (c0, c1) = (code(0), code(1));
                 let name = if launched {
                     super::library::name(
                         "mesh launched",
                         &root_blob,
-                        &[&code_bytes(&code(0)), &code_bytes(&code(1)), crate::launch::bytes()],
+                        &[code_bytes(&c0), code_bytes(&c1), crate::launch::bytes()],
                         &state,
                     )
                 } else {
-                    super::library::name("mesh payload", &root_blob, &[&code_bytes(&code(0)), &code_bytes(&code(1))], &state)
+                    super::library::name("mesh payload", &root_blob, &[code_bytes(&c0), code_bytes(&c1)], &state)
                 };
-                mesh_pipeline(&host.device, &root, amplification, code(0), code(1), &mesh_state, depth_bounds, &name)
+                mesh_pipeline(&host.device, &root, amplification, c0, c1, &mesh_state, depth_bounds, &name)
             };
             let refused = |e: windows::core::Error| {
                 tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -1243,12 +1265,32 @@ fn mesh_pipeline(
 /// A translation's bytes, for the names of the pipelines with the launch
 /// stage and their plain twins (named as before #131: stored libraries keep
 /// loading).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
     if code.pShaderBytecode.is_null() {
-        return Vec::new();
+        return &[];
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+}
+
+/// Whether the host supports anisotropic filtering with point mip sampling
+/// (OPTIONS19), queried once per process.
+fn aniso_point_mip_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        // Older runtimes may not recognize OPTIONS19; that means no support.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
 }
 
 /// Whether the D3D12 runtime accepts the directly-indexed heap flags
@@ -1290,12 +1332,117 @@ fn bindless_heaps_supported() -> bool {
     })
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RootParamKey {
+    Table(Vec<(i32, u32, u32, u32, i32, u32)>),
+    Constants(u32, u32, u32),
+    Descriptor(i32, u32, u32, i32),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RootSigKey {
+    device: usize,
+    compute: bool,
+    params: Vec<(i32, RootParamKey)>,
+    samplers: Vec<[u32; 13]>,
+}
+
+impl RootSigKey {
+    fn of(
+        device: &ID3D12Device,
+        params: &[D3D12_ROOT_PARAMETER1],
+        samplers: &[D3D12_STATIC_SAMPLER_DESC],
+        compute: bool,
+    ) -> Self {
+        let params = params
+            .iter()
+            .map(|p| {
+                // SAFETY: each union arm matches `p.ParameterType`.
+                let kind = unsafe {
+                    match p.ParameterType {
+                        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                            let t = p.Anonymous.DescriptorTable;
+                            let ranges = if t.NumDescriptorRanges == 0 || t.pDescriptorRanges.is_null() {
+                                Vec::new()
+                            } else {
+                                std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                                    .iter()
+                                    .map(|r| {
+                                        (
+                                            r.RangeType.0,
+                                            r.NumDescriptors,
+                                            r.BaseShaderRegister,
+                                            r.RegisterSpace,
+                                            r.Flags.0,
+                                            r.OffsetInDescriptorsFromTableStart,
+                                        )
+                                    })
+                                    .collect()
+                            };
+                            RootParamKey::Table(ranges)
+                        }
+                        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                            let c = p.Anonymous.Constants;
+                            RootParamKey::Constants(c.ShaderRegister, c.RegisterSpace, c.Num32BitValues)
+                        }
+                        kind => {
+                            let d = p.Anonymous.Descriptor;
+                            RootParamKey::Descriptor(kind.0, d.ShaderRegister, d.RegisterSpace, d.Flags.0)
+                        }
+                    }
+                };
+                (p.ShaderVisibility.0, kind)
+            })
+            .collect();
+        let samplers = samplers
+            .iter()
+            .map(|s| {
+                [
+                    s.Filter.0 as u32,
+                    s.AddressU.0 as u32,
+                    s.AddressV.0 as u32,
+                    s.AddressW.0 as u32,
+                    s.MipLODBias.to_bits(),
+                    s.MaxAnisotropy,
+                    s.ComparisonFunc.0 as u32,
+                    s.BorderColor.0 as u32,
+                    s.MinLOD.to_bits(),
+                    s.MaxLOD.to_bits(),
+                    s.ShaderRegister,
+                    s.RegisterSpace,
+                    s.ShaderVisibility.0 as u32,
+                ]
+            })
+            .collect();
+        Self {
+            device: windows::core::Interface::as_raw(device) as usize,
+            compute,
+            params,
+            samplers,
+        }
+    }
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, std::sync::Arc<[u8]>)> {
+    struct CachedRoot(ID3D12RootSignature, std::sync::Arc<[u8]>);
+    // SAFETY: D3D12 root signatures are immutable free-threaded device objects.
+    unsafe impl Send for CachedRoot {}
+    // SAFETY: as above.
+    unsafe impl Sync for CachedRoot {}
+
+    static CACHE: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<RootSigKey, CachedRoot>>> =
+        std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let key = RootSigKey::of(device, params, samplers, compute);
+    if let Some(hit) = CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok((hit.0.clone(), hit.1.clone()));
+    }
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1321,7 +1468,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let (root, bytes): (ID3D12RootSignature, std::sync::Arc<[u8]>) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1337,8 +1484,11 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
-    }
+        (device.CreateRootSignature(0, bytes)?, std::sync::Arc::from(bytes))
+    };
+    let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let entry = cache.entry(key).or_insert_with(|| CachedRoot(root, bytes));
+    Ok((entry.0.clone(), entry.1.clone()))
 }
 
 /// Diagnostic (`VICTORY_PSO_TWIN_TEST=n`): a second, identical host pipeline
@@ -1897,5 +2047,43 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn graphics_state_hash_description_matches_describe_bytes() {
+        let mut g = GraphicsState::default();
+        let mut h = blake3::Hasher::new();
+        g.hash_description(&mut h);
+        assert_eq!(h.finalize(), blake3::hash(g.describe().as_bytes()));
+
+        g.depth_bounds = true;
+        g.inputs = vec![
+            element(DXGI_FORMAT_R32G32B32_FLOAT, 0),
+            element(DXGI_FORMAT_R8G8B8A8_UNORM, 12),
+        ];
+        g.names = vec![
+            std::ffi::CString::new("POSITION").unwrap(),
+            std::ffi::CString::new("TEXCOORD").unwrap(),
+        ];
+        let mut h2 = blake3::Hasher::new();
+        g.hash_description(&mut h2);
+        assert_eq!(h2.finalize(), blake3::hash(g.describe().as_bytes()));
+    }
+
+    #[test]
+    fn root_signature_cache_deduplicates_identical_layouts() {
+        let Some(host) = crate::host::host() else { return };
+        let (r1, b1) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (r2, b2) = root_signature(&host.device, &[], &[], false).unwrap();
+        assert_eq!(
+            windows::core::Interface::as_raw(&r1),
+            windows::core::Interface::as_raw(&r2)
+        );
+        assert_eq!(&*b1, &*b2);
+        let (rc, _) = root_signature(&host.device, &[], &[], true).unwrap();
+        assert_ne!(
+            windows::core::Interface::as_raw(&r1),
+            windows::core::Interface::as_raw(&rc)
+        );
     }
 }

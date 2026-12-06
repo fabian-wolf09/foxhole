@@ -678,7 +678,7 @@ pub(crate) struct State {
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
-    host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    host_targets: Option<(Few<TargetKey, 8>, Option<TargetKey>)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -1504,8 +1504,30 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        enum TargetEntry {
+            Live(&'static ID3D12Resource, crate::descriptor::RtvRecord),
+            Null(D3D12_RENDER_TARGET_VIEW_DESC),
+        }
+        let mut stack_entries: [Option<TargetEntry>; 8] = [const { None }; 8];
+        let mut stack_len = 0usize;
+        let mut spill_entries: Vec<TargetEntry> = Vec::new();
+        let mut push_entry = |entry: TargetEntry| {
+            if spill_entries.is_empty() && stack_len < stack_entries.len() {
+                stack_entries[stack_len] = Some(entry);
+                stack_len += 1;
+            } else {
+                if spill_entries.is_empty() {
+                    spill_entries.reserve(handles.len());
+                    for slot in &mut stack_entries[..stack_len] {
+                        if let Some(e) = slot.take() {
+                            spill_entries.push(e);
+                        }
+                    }
+                }
+                spill_entries.push(entry);
+            }
+        };
+        let mut keys: Few<TargetKey, 8> = Few::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1525,7 +1547,7 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    views.push((None, Some(desc)));
+                    push_entry(TargetEntry::Null(desc));
                     keys.push((0, record.key()));
                 }
                 continue;
@@ -1533,23 +1555,30 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
+            push_entry(TargetEntry::Live(texture, record));
         }
+        let prev_dsv = self.host_targets.as_ref().and_then(|(_, d)| *d);
+        let prev_depth_state = self.depth_state;
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dsv_key = (texture.as_raw() as usize, record.key());
+            self.depth_state = if prev_dsv == Some(dsv_key) {
+                prev_depth_state
+            } else {
+                depth_state(texture, record.depth_desc().as_ref())
+            };
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
+            Some((texture, record, dsv_key))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let now = (keys, dsv.as_ref().map(|(_, _, key)| *key));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
@@ -1557,8 +1586,21 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let mut rtvs: Few<D3D12_CPU_DESCRIPTOR_HANDLE, 8> = Few::default();
+        let make_rtv = |entry: &TargetEntry| match entry {
+            TargetEntry::Live(texture, record) => host.rtv(Some(texture), record.desc().as_ref()),
+            TargetEntry::Null(desc) => host.rtv(None, Some(desc)),
+        };
+        if spill_entries.is_empty() {
+            for entry in stack_entries[..stack_len].iter().flatten() {
+                rtvs.push(make_rtv(entry));
+            }
+        } else {
+            for entry in &spill_entries {
+                rtvs.push(make_rtv(entry));
+            }
+        }
+        let dsv = dsv.map(|(texture, record, _)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -1719,11 +1761,9 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) => {
+                    crate::shadow::find(address, 1).map_or(0, |s| (s.offset(address) & 15) as u32)
+                }
                 _ => 0,
             };
         }
@@ -1850,32 +1890,30 @@ impl State {
             return false;
         }
         let l = &list.list;
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        // Vertex buffers the input layout reads (skipped altogether for mesh draws).
+        if p.slots != 0 {
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let count = 32 - p.slots.leading_zeros() as usize;
+            let mut mask = p.slots;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let v = self.vertex[slot];
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
-            }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
-        }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
         }
         if indexed {
             let v = self.index;
@@ -2334,9 +2372,7 @@ impl State {
             };
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            let gpu = base + ((s.gpu(a) - base) & !15);
+            let gpu = s.gpu(a) - (s.offset(a) & 15);
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -2368,9 +2404,7 @@ impl State {
                 };
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
@@ -2445,9 +2479,7 @@ impl State {
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
+                        let offset = s.offset(*a);
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
@@ -4381,8 +4413,8 @@ impl State {
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            && match &list.list6 {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
@@ -4410,7 +4442,7 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5346,8 +5378,7 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
-            // SAFETY: a live buffer.
-            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            let record = args.gpu(arguments);
             list.keep(&args.buffer);
             self.mesh_scissor(list, true);
             let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
@@ -5532,7 +5563,7 @@ impl State {
             // SAFETY: as above.
             unsafe {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
                     &bounded,
                     at,
@@ -5618,39 +5649,63 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    /// Free-threaded immutable D3D12 command signature.
+    struct SyncSig(ID3D12CommandSignature);
+    // SAFETY: D3D12 command signatures are immutable free-threaded device objects.
+    unsafe impl Send for SyncSig {}
+    // SAFETY: as above.
+    unsafe impl Sync for SyncSig {}
+
+    const COMMON: [(u32, u32); 4] = [(0, 16), (1, 20), (2, 12), (10, 12)];
+    static FAST: [std::sync::OnceLock<Option<SyncSig>>; 4] =
+        [const { std::sync::OnceLock::new() }; 4];
+    let make = || -> Option<SyncSig> {
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
+            ..Default::default()
+        };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: stride,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &argument,
+            NodeMask: 0,
+        };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: a description of one argument; no root arguments.
+        let result = unsafe {
+            crate::host::host()?.device.CreateCommandSignature(
+                &desc,
+                None::<&ID3D12RootSignature>,
+                &mut signature,
+            )
+        };
+        if let Err(e) = result {
+            once!(error = %e, kind, stride, "host command signature refused");
+            return None;
+        }
+        signature.map(SyncSig)
+    };
+    if let Some(slot) = COMMON.iter().position(|&pair| pair == (kind, stride)) {
+        return FAST[slot].get_or_init(make).as_ref().map(|s| &s.0);
     }
-    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
-        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
-        ..Default::default()
-    };
-    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: stride,
-        NumArgumentDescs: 1,
-        pArgumentDescs: &argument,
-        NodeMask: 0,
-    };
-    let mut signature: Option<ID3D12CommandSignature> = None;
-    // SAFETY: a description of one argument; no root arguments.
-    let result = unsafe {
-        crate::host::host()?.device.CreateCommandSignature(
-            &desc,
-            None::<&ID3D12RootSignature>,
-            &mut signature,
-        )
-    };
-    if let Err(e) = result {
-        once!(error = %e, kind, stride, "host command signature refused");
-        return None;
+    static OTHER: std::sync::RwLock<Vec<((u32, u32), &'static SyncSig)>> =
+        std::sync::RwLock::new(Vec::new());
+    if let Some(&(_, s)) = OTHER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == (kind, stride))
+    {
+        return Some(&s.0);
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    let mut made = OTHER.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(&s.0);
+    }
+    let signature: &'static SyncSig = Box::leak(Box::new(make()?));
+    made.push(((kind, stride), signature));
+    Some(&signature.0)
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
@@ -5719,6 +5774,14 @@ impl<T: Copy, const N: usize> Few<T, N> {
         }
     }
 }
+
+impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq, const N: usize> Eq for Few<T, N> {}
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
     type Target = [T];
@@ -6066,7 +6129,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Some(l1) = &list.list1
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };

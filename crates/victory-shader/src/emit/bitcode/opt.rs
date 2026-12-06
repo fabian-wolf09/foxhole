@@ -31,6 +31,78 @@
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::OnceLock;
+
+/// Fast non-cryptographic hasher for internal optimizer maps.
+#[derive(Default)]
+struct Fx(u64);
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// Inline argument list for CSE keys (nearly all DXIL calls/GEPs have <= 6 args),
+/// avoiding two heap `Vec<V>` allocations per pure call/GEP during `merge`.
+#[derive(Debug, Clone)]
+enum SmallArgs {
+    Inline([V; 6], u8),
+    Heap(Box<[V]>),
+}
+
+impl SmallArgs {
+    fn from_slice(args: &[V]) -> Self {
+        if args.len() <= 6 {
+            let mut buf = [V::Inst(0); 6];
+            buf[..args.len()].copy_from_slice(args);
+            Self::Inline(buf, args.len() as u8)
+        } else {
+            Self::Heap(args.into())
+        }
+    }
+
+    fn as_slice(&self) -> &[V] {
+        match self {
+            Self::Inline(buf, len) => &buf[..usize::from(*len)],
+            Self::Heap(slice) => slice,
+        }
+    }
+}
+
+impl PartialEq for SmallArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallArgs {}
+
+impl Hash for SmallArgs {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -97,8 +169,8 @@ enum Key {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
+    Call(u32, SmallArgs),
+    Gep(Ty, V, SmallArgs),
     Load(V),
 }
 
@@ -133,8 +205,8 @@ fn opposite(p: u8) -> u8 {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: FxMap<V, bool>,
+    compares: FxMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -166,6 +238,38 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
         }
     }
     v
+}
+
+/// [`resolve`] with path compression on `repl` to avoid quadratic chains.
+fn resolve_compress(repl: &mut [Option<V>], start: V) -> V {
+    let V::Inst(first) = start else { return start };
+    let Some(mut cur) = repl[first as usize] else {
+        return start;
+    };
+    let mut root = cur;
+    let mut depth = 1u32;
+    while let V::Inst(i) = root {
+        match repl[i as usize] {
+            Some(next) => {
+                root = next;
+                depth += 1;
+            }
+            None => break,
+        }
+    }
+    if depth > 1 {
+        repl[first as usize] = Some(root);
+        while let V::Inst(i) = cur {
+            match repl[i as usize] {
+                Some(next) if next != root => {
+                    repl[i as usize] = Some(root);
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+    }
+    root
 }
 
 /// Replaces every value `op` reads by `f` of it.
@@ -229,7 +333,8 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let check = std::env::var_os("VICTORY_OPT_CHECK").is_some();
+        static CHECK: OnceLock<bool> = OnceLock::new();
+        let check = *CHECK.get_or_init(|| std::env::var_os("VICTORY_OPT_CHECK").is_some());
         if check {
             self.check_homes("lowering");
         }
@@ -237,13 +342,19 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            let mut tree: Option<Tree> = None;
             for round in 0..4 {
-                let mut changed = self.merge(passes);
+                let dom = tree.get_or_insert_with(|| self.dominator_tree());
+                let mut changed = self.merge(passes, dom);
                 if check {
                     self.check_homes(&format!("merge round {round}"));
                 }
                 if passes & FOLD != 0 {
-                    changed |= self.prune();
+                    let pruned = self.prune();
+                    if pruned {
+                        tree = None;
+                    }
+                    changed |= pruned;
                     if check {
                         self.check_homes(&format!("prune round {round}"));
                     }
@@ -522,56 +633,79 @@ impl Module {
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        self.bounded_memo(v, depth, &mut FxMap::default())
+    }
+
+    fn bounded_memo(&self, v: V, depth: u32, memo: &mut FxMap<(u32, u32), Option<f32>>) -> Option<f32> {
         if let Some(k) = self.float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
-        let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
+        let next_depth = depth.checked_sub(1)?;
+        if let Some(&cached) = memo.get(&(i, depth)) {
+            return cached;
+        }
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
-        match &self.insts[i as usize].op {
+        let result = match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
+                        self.bounded_memo(y, next_depth, memo)
+                    }
                     _ => None,
                 },
                 _ => None,
             },
-            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
-            Op::Call(_, args) => {
+            Op::Bin(Bin::Mul, a, b) => self
+                .bounded_memo(*a, next_depth, memo)
+                .and_then(|x| self.bounded_memo(*b, next_depth, memo).and_then(|y| held(x + y))),
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => self
+                .bounded_memo(*a, next_depth, memo)
+                .and_then(|x| self.bounded_memo(*b, next_depth, memo).and_then(|y| held(x.max(y) + 1.0))),
+            Op::Select(_, a, b) => self
+                .bounded_memo(*a, next_depth, memo)
+                .and_then(|x| self.bounded_memo(*b, next_depth, memo).map(|y| x.max(y))),
+            Op::Call(_, args) => (|| {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
                     // Saturated, a fraction, a cosine or sine (of a number).
                     (7, [_]) => Some(0.0),
-                    (6, [x]) => of(*x),
-                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
-                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (6, [x]) => self.bounded_memo(*x, next_depth, memo),
+                    (22 | 12 | 13, [x]) => self.bounded_memo(*x, next_depth, memo).map(|_| 0.0),
+                    (26..=29, [x]) => held(self.bounded_memo(*x, next_depth, memo)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
                     // minimum (36) of a constant and a maximum of another.
-                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                    (35 | 36, [a, b]) => match (
+                        self.bounded_memo(*a, next_depth, memo),
+                        self.bounded_memo(*b, next_depth, memo),
+                    ) {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
                             let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let k = self.float_k(k).and_then(|_| self.bounded_memo(k, next_depth, memo))?;
                             let V::Inst(j) = inner else { return None };
                             let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
                             (code == other).then_some(())?;
-                            Some(k.max(of(*low)?))
+                            Some(k.max(self.bounded_memo(*low, next_depth, memo)?))
                         }
                     },
-                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    (46, [a, b, c]) => held(
+                        (self.bounded_memo(*a, next_depth, memo)? + self.bounded_memo(*b, next_depth, memo)?)
+                            .max(self.bounded_memo(*c, next_depth, memo)?)
+                            + 1.0,
+                    ),
                     _ => None,
                 }
-            }
+            })(),
             _ => None,
-        }
+        };
+        memo.insert((i, depth), result);
+        result
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -837,8 +971,8 @@ impl Module {
             // serves the uses of another below it (29 of the title's
             // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
             Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
+            Op::Call(f, args) => Key::Call(*f, SmallArgs::from_slice(args)),
+            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, SmallArgs::from_slice(idx)),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
@@ -846,88 +980,101 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, tree: &Tree) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
-        let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
         if passes & FOLD != 0 {
-            let mut again = true;
+            let mut unresolved: Vec<u32> = tree
+                .order
+                .iter()
+                .flat_map(|&b| self.blocks[b].phis.iter().copied())
+                .collect();
+            let mut again = !unresolved.is_empty();
             while again {
                 again = false;
-                for &b in &tree.order {
-                    for &p in &self.blocks[b].phis {
-                        if repl[p as usize].is_some() {
+                unresolved.retain(|&p| {
+                    if repl[p as usize].is_some() {
+                        return false;
+                    }
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        return false;
+                    };
+                    let mut one = None;
+                    let mut same = true;
+                    for &(v, _) in incoming {
+                        let v = resolve_compress(&mut repl, v);
+                        if v == V::Inst(p) {
                             continue;
                         }
-                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                            continue;
-                        };
-                        let mut one = None;
-                        let mut same = true;
-                        for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
-                            if v == V::Inst(p) {
-                                continue;
+                        match one {
+                            None => one = Some(v),
+                            Some(o) if o == v => {}
+                            Some(_) => {
+                                same = false;
+                                break;
                             }
-                            match one {
-                                None => one = Some(v),
-                                Some(o) if o == v => {}
-                                Some(_) => same = false,
-                            }
-                        }
-                        if let (true, Some(v)) = (same, one) {
-                            repl[p as usize] = Some(v);
-                            again = true;
-                            changed = true;
                         }
                     }
-                }
+                    if let (true, Some(v)) = (same, one) {
+                        repl[p as usize] = Some(v);
+                        again = true;
+                        changed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: FxMap<Key, V> = FxMap::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: FxMap<Key, V> = FxMap::default();
+        let mut joins: FxMap<Vec<(usize, V)>, V> = FxMap::default();
         let mut facts = Facts::default();
+        let mut undo_keys: Vec<Key> = Vec::new();
+        let mut learned = Learned::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
+                Step::Leave(km, bm, cm) => {
+                    for k in undo_keys.drain(km..) {
                         known.remove(&k);
                     }
-                    for v in learned.bits {
+                    for v in learned.bits.drain(bm..) {
                         facts.bits.remove(&v);
                     }
-                    for k in learned.compares {
+                    for k in learned.compares.drain(cm..) {
                         facts.compares.remove(&k);
                     }
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let keys_mark = undo_keys.len();
+            let bits_mark = learned.bits.len();
+            let compares_mark = learned.compares.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
+                let c = resolve_compress(&mut repl, c);
+                self.learn(c, b == t, &mut facts, &mut learned, 8);
             }
             let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
                 Some(true) => yes,
@@ -937,7 +1084,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -946,11 +1093,11 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = incoming
-                        .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
-                        .collect();
-                    key.sort();
+                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                    for &(v, from) in incoming {
+                        key.push((from, resolve_compress(&mut repl, v)));
+                    }
+                    key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
@@ -969,7 +1116,7 @@ impl Module {
             let mut kept = Vec::with_capacity(body.len());
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
+                    let v = resolve_compress(&mut repl, v);
                     let bit = known_bit(&facts, v);
                     changed |= bit != v;
                     bit
@@ -999,7 +1146,7 @@ impl Module {
                         continue;
                     }
                     known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    undo_keys.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1021,10 +1168,10 @@ impl Module {
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = known_bit(&facts, resolve(&repl, c));
+                let c = known_bit(&facts, resolve_compress(&mut repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(keys_mark, bits_mark, compares_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }

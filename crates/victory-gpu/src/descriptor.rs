@@ -149,6 +149,14 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    // Fast path: once `Heap::host` has initialized and replayed `pending`,
+    // `OnceLock::get()` provides Acquire visibility without locking `pending`.
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -158,6 +166,71 @@ fn mirror(handle: u64) {
                 host.mirror(index, handle, false);
             }
         }
+    }
+}
+
+/// Mirrors a contiguous range of `count` descriptors starting at `dst` with
+/// stride `step`, taking `SHADER_HEAPS` and resolving the target heap once.
+#[cfg(windows)]
+fn mirror_range(dst: u64, count: u32, step: u64) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst);
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(range_end) = dst.checked_add(u64::from(count) * step) else {
+        return;
+    };
+    let Some(&(_, end, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&dst))
+    else {
+        // Not starting inside a shader-visible heap; only fall back per slot if
+        // the range straddles into one.
+        if heaps.iter().any(|&(start, end, _)| start < range_end && end > dst) {
+            drop(heaps);
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step);
+            }
+        }
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    if range_end <= end
+        && increment(heap.desc.kind).map(u64::from) == Some(step)
+        && let Some(first) = heap.index(dst)
+        && u64::from(first) + u64::from(count) <= u64::from(heap.desc.count)
+    {
+        if let Some(host) = heap.host.get() {
+            if let Some(host) = host {
+                for i in 0..count {
+                    host.mirror(first + i, dst + u64::from(i) * step, false);
+                }
+            }
+            return;
+        }
+        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match heap.host.get() {
+            None => pending.extend(first..first + count),
+            Some(host) => {
+                drop(pending);
+                if let Some(host) = host {
+                    for i in 0..count {
+                        host.mirror(first + i, dst + u64::from(i) * step, false);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    drop(heaps);
+    for i in 0..u64::from(count) {
+        mirror(dst + i * step);
     }
 }
 
@@ -857,7 +930,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -918,16 +991,72 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
+/// Fast non-cryptographic word hasher for internal view/shape lookup maps.
+#[derive(Default)]
+struct ViewHasher(u64);
+
+impl ViewHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for ViewHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.mix(u64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap())));
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type ViewMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<ViewHasher>>;
+
+#[derive(Default)]
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: ViewMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: ViewMap<Shape, u32>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -939,15 +1068,8 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-    ownerless: std::collections::VecDeque::new(),
-});
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(Views::default()));
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Once the shapes of placed views are full (the
@@ -1573,9 +1695,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_range(dst, count, step);
     }
 }
 
@@ -1595,32 +1715,32 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let mut di = 0usize;
+    let (mut to, mut room) = (0u64, 0u32);
+    for si in 0..src_ranges as usize {
+        // SAFETY: the title passes `src_ranges` starts and sizes (or null sizes).
+        let (mut from, mut left) = unsafe {
+            (
+                *src_starts.add(si),
+                if src_sizes.is_null() { 1 } else { *src_sizes.add(si) },
+            )
+        };
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst_ranges as usize {
+                    return;
+                }
+                // SAFETY: the title passes `dst_ranges` starts and sizes (or null sizes).
+                (to, room) = unsafe {
+                    (
+                        *dst_starts.add(di),
+                        if dst_sizes.is_null() { 1 } else { *dst_sizes.add(di) },
+                    )
+                };
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
@@ -2060,15 +2180,7 @@ mod tests {
     /// reused rather than added, and views of resources are never dropped.
     #[test]
     fn ownerless_entries_are_capped() {
-        let mut views = Views {
-            list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
-            free: Vec::new(),
-            shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
-            ownerless: std::collections::VecDeque::new(),
-        };
+        let mut views = Views::default();
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
         let named = |views: &Views, words: [u32; 2], view: &View| {
             views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
@@ -2218,5 +2330,47 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn copy_handles_uneven_zero_and_null_size_ranges() {
+        let null = std::ptr::null();
+        let src_slots = [0u64; 5 * 4];
+        let dst_slots = [0u64; 5 * 4];
+        let src_base = src_slots.as_ptr() as u64;
+        let dst_base = dst_slots.as_ptr() as u64;
+        for i in 0..5u64 {
+            create_cbv(null, &[0x100 * (i as u32 + 1), 1, 256, 0], src_base + i * 32);
+        }
+        // Uneven ranges with 0-length entries on both src and dst sides:
+        // src copies slots [1, 2, 3, 4] into dst slots [0, 2, 3, 4].
+        let src_starts = [src_base, src_base + 32, src_base + 3 * 32];
+        let src_sizes = [0u32, 2, 2];
+        let dst_starts = [dst_base, dst_base + 32, dst_base + 2 * 32];
+        let dst_sizes = [1u32, 0, 3];
+        copy(
+            null,
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            0,
+        );
+        assert_eq!(view(dst_base), view(src_base + 32));
+        assert_eq!(view(dst_base + 32), None);
+        assert_eq!(view(dst_base + 2 * 32), view(src_base + 2 * 32));
+        assert_eq!(view(dst_base + 3 * 32), view(src_base + 3 * 32));
+        assert_eq!(view(dst_base + 4 * 32), view(src_base + 4 * 32));
+
+        // Null size arrays imply 1 descriptor per range.
+        let dst2 = [0u64; 2 * 4];
+        let dst2_base = dst2.as_ptr() as u64;
+        let s = [src_base + 4 * 32, src_base];
+        let d = [dst2_base, dst2_base + 32];
+        copy(null, 2, d.as_ptr(), std::ptr::null(), 2, s.as_ptr(), std::ptr::null(), 0);
+        assert_eq!(view(dst2_base), view(src_base + 4 * 32));
+        assert_eq!(view(dst2_base + 32), view(src_base));
     }
 }

@@ -971,6 +971,9 @@ fn refused_keys(listed: &str, fingerprint: &str) -> HashSet<String> {
         .collect()
 }
 
+static REFUSED_INIT: AtomicBool = AtomicBool::new(false);
+static REFUSED_ANY: AtomicBool = AtomicBool::new(false);
+
 fn refused_ones() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     // (Before the lock: the fingerprint asks the host.)
     let fingerprint = refused_under();
@@ -984,9 +987,11 @@ fn refused_ones() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
         };
         let set = refused_keys(&listed, fingerprint);
         if !set.is_empty() {
+            REFUSED_ANY.store(true, Ordering::Release);
             tracing::info!(pipelines = set.len(), "title pipelines not made: their making ended a thread in an earlier run");
         }
         *refused = Some(set);
+        REFUSED_INIT.store(true, Ordering::Release);
     }
     refused
 }
@@ -994,6 +999,9 @@ fn refused_ones() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 /// Whether making the title pipeline with `key` ended its thread, in this
 /// run or an earlier one.
 pub(crate) fn refused(key: &str) -> bool {
+    if REFUSED_INIT.load(Ordering::Acquire) && !REFUSED_ANY.load(Ordering::Acquire) {
+        return false;
+    }
     refused_ones().as_ref().is_some_and(|r| r.contains(key))
 }
 
@@ -1004,6 +1012,7 @@ pub(crate) fn note_refused(key: &str, what: &str) {
     if !refused.get_or_insert_default().insert(key.to_owned()) {
         return;
     }
+    REFUSED_ANY.store(true, Ordering::Release);
     let Some(dir) = DIR.get() else { return };
     let line = format!("{key} {} {what}\n", refused_under());
     let written = std::fs::create_dir_all(dir).and_then(|()| {

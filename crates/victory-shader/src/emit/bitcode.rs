@@ -695,12 +695,8 @@ impl Module {
     }
 
     /// The blocks a block's terminator branches to.
-    fn successors(&self, b: usize) -> Vec<usize> {
-        match self.blocks[b].term {
-            Some(Term::Br(t)) => vec![t],
-            Some(Term::CondBr(_, t, f)) => vec![t, f],
-            _ => Vec::new(),
-        }
+    fn successors(&self, b: usize) -> Succs {
+        successors(self.blocks[b].term)
     }
 
     /// Gives every loop header one back edge, as DXC's code has:
@@ -1252,9 +1248,16 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 }
 
 /// A block's successors (at most two), without allocating.
+#[derive(Debug)]
 struct Succs {
     to: [usize; 2],
     len: usize,
+}
+
+impl<const N: usize> PartialEq<[usize; N]> for Succs {
+    fn eq(&self, other: &[usize; N]) -> bool {
+        &**self == other.as_slice()
+    }
 }
 
 impl std::ops::Deref for Succs {
@@ -1362,7 +1365,11 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
     }
 }
 

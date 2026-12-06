@@ -146,15 +146,18 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        if let Some(g) = graphics.as_deref() {
+            g.hash_description(&mut key);
+        }
         let required_initialization = required_initialization(&shaders);
         let scene_input = required_initialization || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let key = key.finalize().to_hex()[..32].to_owned();
-        let refused = left_out(&shaders).is_none() && super::library::refused(&key);
-        let left_out = left_out(&shaders)
+        let left = left_out(&shaders);
+        let refused = left.is_none() && super::library::refused(&key);
+        let left_out = left
             .or_else(|| {
                 known_bad(&key).then_some("its driver's compiler hung or crashed on it in a warm (warm-bad.txt), left out")
             })
@@ -270,10 +273,10 @@ impl Pending {
                 }
             };
             let _ = self.made.set(made);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
     }
 }
 
@@ -752,8 +755,10 @@ impl Queue {
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
+    #[cfg(test)]
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let slow = priority != REQUESTED && slow_limit() != usize::MAX && super::library::slow(&p.key);
+        self.push_as(p, priority, slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -797,7 +802,10 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+/// Separate condvars for screen-only workers and general workers so pushes wake
+/// only a worker that can actually claim the queued pipeline (`notify_one`).
+static AVAILABLE_SCREEN: Condvar = Condvar::new();
+static AVAILABLE_GENERAL: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -811,14 +819,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    // Check `library::slow` outside `QUEUE` lock (and skip for requested work,
+    // which never enters `queue.slow`).
+    let slow = priority != REQUESTED && slow_limit() != usize::MAX && super::library::slow(&p.key);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if let Some(new) = queue.push_as(p, priority, slow) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        if priority == REQUESTED && p.screen && screens_first() {
+            AVAILABLE_SCREEN.notify_one();
+        }
+        AVAILABLE_GENERAL.notify_one();
     }
 }
 
@@ -827,11 +839,12 @@ const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let cond = if screens_only { &AVAILABLE_SCREEN } else { &AVAILABLE_GENERAL };
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = cond.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -906,7 +919,9 @@ fn spawn_worker(i: usize) -> bool {
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
+                            if !queue.slow.is_empty() {
+                                AVAILABLE_GENERAL.notify_one();
+                            }
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();

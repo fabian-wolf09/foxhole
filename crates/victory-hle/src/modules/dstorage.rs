@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -576,6 +575,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Threads currently waiting on `Scheduler::finished` (full queue or close).
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -647,6 +648,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -845,7 +847,9 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
     }
 }
 
@@ -1039,13 +1043,17 @@ fn close_lane(id: u64) {
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1333,7 +1341,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    let enqueued = stream_log::now();
+    let enqueued = if stream_log::on() { stream_log::now() } else { 0 };
     queue(this, Command::Status(Status { array, index, enqueued }));
 }
 
@@ -1381,10 +1389,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1458,12 +1468,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = ScratchBuf::take(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         // The compressed bytes aren't needed past here: not held while BCPack unpacks.
         drop(source);
-        Cow::Owned(packed)
+        SourceBuf::Scratch(packed)
     } else {
         source
     };
@@ -1569,18 +1579,113 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
+/// Maximum per-buffer capacity retained in each worker's thread-local scratch
+/// pool so an outlier request does not stay pinned across all worker threads.
+const SCRATCH_KEEP_CAP: usize = 8 << 20;
+/// Maximum cached scratch buffers per worker (source + zlib→bcpack
+/// intermediate + non-contiguous page destination).
+const SCRATCH_KEEP_COUNT: usize = 3;
+
+thread_local! {
+    static SCRATCH_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reusable per-worker byte buffer avoiding per-request large heap allocations
+/// (`VirtualAlloc`/`VirtualFree` address-space lock & zero-page faults).
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl ScratchBuf {
+    fn take(len: usize) -> Self {
+        let mut buf = SCRATCH_POOL
+            .try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if let Some((idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.capacity() >= len)
+                    .min_by_key(|(_, v)| v.capacity())
+                {
+                    pool.swap_remove(idx)
+                } else if let Some((idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, v)| v.capacity())
+                {
+                    pool.swap_remove(idx)
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        Self { buf, len }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for ScratchBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() == 0 || buf.capacity() > SCRATCH_KEEP_CAP {
+            return;
+        }
+        let _ = SCRATCH_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < SCRATCH_KEEP_COUNT {
+                pool.push(buf);
+            }
+        });
+    }
+}
+
+enum SourceBuf {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a reusable per-worker scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBuf, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBuf::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ScratchBuf::take(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBuf::Scratch(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1675,6 +1780,9 @@ fn into_destination(
     // as it is.)
     for _ in 0..3 {
         into_pages(&pages, offset, len, &mut fill)?;
+        if list_matches(list, &pages) {
+            break;
+        }
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1706,7 +1814,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
+    let mut data = ScratchBuf::take(len);
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -1744,6 +1852,15 @@ fn into_pages(
         );
         Err(E_INVALIDARG)
     }
+}
+
+/// Whether `list` still names the exact `pages` slice without allocating.
+fn list_matches(list: *const usize, pages: &[usize]) -> bool {
+    pages.iter().enumerate().all(|(i, &expected)| {
+        // SAFETY: `pages.len()` equals `(offset + len).div_ceil(PAGE)`,
+        // matching `read_list`'s bounds on the title's page list.
+        unsafe { list.add(i).read_volatile() == expected }
+    })
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
@@ -2305,6 +2422,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            finished_waiters: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2653,5 +2771,38 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn scratch_buf_reuses_memory_truncates_cleanly_and_drops_oversized() {
+        SCRATCH_POOL.with(|pool| pool.borrow_mut().clear());
+        let ptr = {
+            let mut a = ScratchBuf::take(64 << 10);
+            a.fill(0xAB);
+            a.truncate(128);
+            assert_eq!(a.len(), 128);
+            a.as_ptr()
+        };
+        {
+            let b = ScratchBuf::take(16 << 10);
+            assert_eq!(b.len(), 16 << 10);
+            assert_eq!(b.as_ptr(), ptr, "reused cached scratch allocation");
+        }
+        // Oversized allocations above SCRATCH_KEEP_CAP are freed rather than cached.
+        SCRATCH_POOL.with(|pool| pool.borrow_mut().clear());
+        {
+            let big = ScratchBuf::take(SCRATCH_KEEP_CAP + 4096);
+            assert_eq!(big.len(), SCRATCH_KEEP_CAP + 4096);
+        }
+        SCRATCH_POOL.with(|pool| assert!(pool.borrow().is_empty()));
+    }
+
+    #[test]
+    fn list_matches_detects_single_page_change() {
+        let mut backing = [10usize, 20, 30, 40];
+        assert!(list_matches(backing.as_ptr(), &[10, 20, 30, 40]));
+        backing[2] = 99;
+        assert!(!list_matches(backing.as_ptr(), &[10, 20, 30, 40]));
+        assert!(list_matches(backing.as_ptr(), &[10, 20, 99, 40]));
     }
 }

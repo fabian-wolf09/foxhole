@@ -347,8 +347,14 @@ fn unspill(
         written.push(codes);
         read.push(from);
     }
+    if !stores.iter().any(|&s| s) {
+        return Vec::new();
+    }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
     for reg in 0..256 {
+        if !stores[reg] {
+            continue;
+        }
         let Some(last) = other[reg] else { continue };
         let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
         let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
