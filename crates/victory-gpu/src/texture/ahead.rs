@@ -31,10 +31,63 @@ const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
+/// lists, as before. Defaults match `main` (96 MiB, or 32 MiB when host RAM
+/// is limited); override via `VICTORY_UPLOAD_AHEAD_MB` (clamped 16..=512).
 const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
+const MOST_LIMITED_RAM: u64 = 32 << 20;
+/// Bytes and textures of one submission at most. Defaults match `main`
+/// (16 MiB, 64 textures); override via `VICTORY_UPLOAD_AHEAD_BATCH_MB`
+/// (clamped 1..=64) and `VICTORY_UPLOAD_AHEAD_BATCH_COUNT` (clamped 1..=256).
 const BATCH: (u64, usize) = (16 << 20, 64);
+
+fn inflight_limit(override_mb: Option<u64>, limited: bool) -> u64 {
+    match override_mb {
+        Some(mb) => mb.clamp(16, 512) << 20,
+        None if limited => MOST_LIMITED_RAM,
+        None => MOST,
+    }
+}
+
+fn max_inflight_bytes() -> u64 {
+    static OVERRIDE_MB: OnceLock<Option<u64>> = OnceLock::new();
+    let override_mb = *OVERRIDE_MB
+        .get_or_init(|| std::env::var("VICTORY_UPLOAD_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    inflight_limit(override_mb, crate::residency::limited_host_ram())
+}
+
+fn choose_worker_count(override_threads: Option<usize>) -> usize {
+    override_threads.map_or(2, |n| n.clamp(1, 8))
+}
+
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let override_threads =
+            std::env::var("VICTORY_UPLOAD_AHEAD_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        choose_worker_count(override_threads)
+    })
+}
+
+fn choose_batch(override_mb: Option<u64>, override_count: Option<usize>) -> (u64, usize) {
+    let bytes = override_mb.map_or(BATCH.0, |mb| mb.clamp(1, 64) << 20);
+    let count = override_count.map_or(BATCH.1, |n| n.clamp(1, 256));
+    (bytes, count)
+}
+
+fn batch_limits() -> (u64, usize) {
+    static LIMITS: OnceLock<(u64, usize)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let mb = std::env::var("VICTORY_UPLOAD_AHEAD_BATCH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let count =
+            std::env::var("VICTORY_UPLOAD_AHEAD_BATCH_COUNT").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        choose_batch(mb, count)
+    })
+}
+
+fn below_normal_workers() -> bool {
+    static BELOW: OnceLock<bool> = OnceLock::new();
+    *BELOW.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD_BELOW_NORMAL").is_some_and(|v| v != "0"))
+}
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -104,7 +157,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = max_inflight_bytes();
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -203,7 +256,8 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = worker_count();
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -236,6 +290,14 @@ impl Worker {
     }
 
     fn work(self) {
+        if below_normal_workers() {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            // SAFETY: opt-in lowering of the background detile/copy worker's priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        }
+        let batch = batch_limits();
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -245,7 +307,7 @@ impl Worker {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
                 let mut bytes = 0;
-                while bytes < BATCH.0 && jobs.len() < BATCH.1
+                while bytes < batch.0 && jobs.len() < batch.1
                     && let Some(job) = queue.pop_front()
                 {
                     bytes += job.staging.read as u64;
@@ -469,5 +531,24 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn upload_ahead_tuning_keeps_defaults_and_clamps_overrides() {
+        assert_eq!(inflight_limit(None, false), 96 << 20);
+        assert_eq!(inflight_limit(None, true), 32 << 20);
+        assert_eq!(inflight_limit(Some(256), true), 256 << 20);
+        assert_eq!(inflight_limit(Some(4), false), 16 << 20);
+        assert_eq!(inflight_limit(Some(2048), false), 512 << 20);
+
+        assert_eq!(choose_worker_count(None), 2);
+        assert_eq!(choose_worker_count(Some(0)), 1);
+        assert_eq!(choose_worker_count(Some(4)), 4);
+        assert_eq!(choose_worker_count(Some(32)), 8);
+
+        assert_eq!(choose_batch(None, None), (16 << 20, 64));
+        assert_eq!(choose_batch(Some(8), Some(48)), (8 << 20, 48));
+        assert_eq!(choose_batch(Some(0), Some(0)), (1 << 20, 1));
+        assert_eq!(choose_batch(Some(999), Some(999)), (64 << 20, 256));
     }
 }
