@@ -322,6 +322,73 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     });
 }
 
+#[test]
+fn scalar_min_max_set_scc_from_comparison_not_nonzero_result() {
+    let cases = [
+        [5, 3, 0, 0],
+        [3, 5, 0, 0],
+        [0, 5, 0, 0],
+        [5, 0, 0, 0],
+        [5, 5, 0, 0],
+        [(-5i32) as u32, 3, 0, 0],
+        [3, (-5i32) as u32, 0, 0],
+        [0, (-1i32) as u32, 0, 0],
+        [(-1i32) as u32, 0, 0, 0],
+    ];
+    for (op, name, cmp) in [
+        (0x06u8, "s_min_i32", (|a: u32, b: u32| (a as i32) < (b as i32)) as fn(u32, u32) -> bool),
+        (0x07u8, "s_min_u32", |a: u32, b: u32| a < b),
+        (0x08u8, "s_max_i32", |a: u32, b: u32| (a as i32) > (b as i32)),
+        (0x09u8, "s_max_u32", |a: u32, b: u32| a > b),
+    ] {
+        let scc_shader = build_valu_cs(&[
+            sop2(op, 16, 0, 1),       // s_{min,max}_{i,u}32 s16, s0, s1
+            sop2(0x0a, 18, 129, 128), // s_cselect_b32 s18, 1, 0
+            vop1(1, 0, sgpr(18)),     // v_mov_b32 v0, s18
+        ]);
+        run_cases(&scc_shader, &cases, |backend, _, input, got| {
+            let expected = u32::from(cmp(input[0], input[1]));
+            assert_eq!(got, expected, "{backend} {name} SCC for ({:#x}, {:#x})", input[0], input[1]);
+        });
+    }
+}
+
+#[test]
+fn scalar_lshl_add_sets_scc_carry_for_64bit_addressing() {
+    let cases = [
+        [0, 0, 0, 0],
+        [1, 4, 0, 0],
+        [0x8000_0000, 0, 0, 0],
+        [0x4000_0000, 0, 0, 0],
+        [0x2000_0000, 0, 0, 0],
+        [0x1000_0000, 0, 0, 0],
+        [0x3fff_ffff, 4, 0, 0],
+        [0x3fff_ffff, 3, 0, 0],
+        [0x0fff_ffff, 0x0000_0010, 0, 0],
+        [0x0fff_ffff, 0xf000_0000, 0, 0],
+    ];
+    for (shift, op) in [(1u32, 0x2eu8), (2, 0x2f), (3, 0x30), (4, 0x31)] {
+        let low_shader = build_valu_cs(&[
+            sop2(op, 16, 0, 1),   // s_lshl{shift}_add_u32 s16, s0, s1
+            vop1(1, 0, sgpr(16)), // v_mov_b32 v0, s16
+        ]);
+        let carry_shader = build_valu_cs(&[
+            sop2(op, 16, 0, 1),       // s_lshl{shift}_add_u32 s16, s0, s1
+            sop2(0x04, 18, 128, 128), // s_addc_u32 s18, 0, 0
+            vop1(1, 0, sgpr(18)),     // v_mov_b32 v0, s18
+        ]);
+        run_cases(&low_shader, &cases, |backend, _, input, got| {
+            let wide = (u64::from(input[0]) << shift) + u64::from(input[1]);
+            assert_eq!(got, wide as u32, "{backend} s_lshl{shift}_add_u32 low for ({:#x}, {:#x})", input[0], input[1]);
+        });
+        run_cases(&carry_shader, &cases, |backend, _, input, got| {
+            let wide = (u64::from(input[0]) << shift) + u64::from(input[1]);
+            let expected_carry = u32::from(wide >= (1u64 << 32));
+            assert_eq!(got, expected_carry, "{backend} s_lshl{shift}_add_u32 SCC for ({:#x}, {:#x})", input[0], input[1]);
+        });
+    }
+}
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }

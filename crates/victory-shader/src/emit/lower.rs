@@ -2557,7 +2557,7 @@ impl<'a> Lower<'a> {
         let sfx = if float { "f32" } else { "i32" };
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                 let r = self.s.op(
                     c,
                     &format!("wavePrefixOp.{sfx}"),
@@ -5811,13 +5811,13 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
                 self.quad_read(x, lanes)
-            } else if self.s.threads.is_some()
-                && self.s.mesh.is_none()
-                && self.exchange.is_none()
-            {
+            } else if self.s.threads.is_some() && self.s.mesh.is_none() {
                 // A console lane sends a swizzle value only when its EXEC
                 // bit is set. Ballot the guard over the host lanes present
                 // here so absent lanes and lanes masked by EXEC both read as zero.
+                // Under wave64-on-wave32 (`exchange.is_some()`), `ds_swizzle_b32`
+                // only permutes within each 32-lane group, so the local host
+                // wave's ballot covers every source lane.
                 let on = guard.unwrap_or_else(|| self.s.m.bool(true));
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -6906,9 +6906,18 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(shift);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // RDNA2: SCC = (((uint64)a << shift) + (uint64)b) >= 2^32.
+                let hi_shift = self.s.m.i32(32 - shift);
+                let hi = self.s.m.bin(c, Bin::LShr, a, hi_shift);
+                let z = self.s.m.i32(0);
+                let shift_ovf = self.s.m.cmp(c, pred::NE, hi, z);
+                let add_ovf = self.s.m.cmp(c, pred::IULT, r, t);
+                let carry = self.s.m.bin(c, Bin::Or, shift_ovf, add_ovf);
+                (r, Some(carry))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6919,7 +6928,7 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                (self.s.m.select(c, t, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -12167,7 +12176,7 @@ impl<'a> Lower<'a> {
         let has_cl = name.ends_with("_cl");
         let (op, sample) = match name {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
-            "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
+            "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" | "image_sample_l_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
             "image_sample_c_lz" => (65, true),
             "image_sample_d" | "image_sample_d_cl" => (63, true),
@@ -12342,13 +12351,33 @@ impl<'a> Lower<'a> {
                 *o = zero;
             }
             if offset_word && offsets > 0 {
-                let w = addr_val(self, 0)?;
-                for (k, at) in [(0, 26), (1, 18)].into_iter().take(offsets.min(2)) {
-                    // Bits at..at+5 sign-extended: shift up, then down.
-                    let left = self.s.m.i32(at);
-                    let t = self.s.m.bin(c, Bin::Shl, w, left);
-                    let k26 = self.s.m.i32(26);
-                    os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                // The offset word is always a full 32-bit VGPR (even with a16):
+                // 6-bit signed X in bits 0..5, Y in 8..13, Z in 16..21.
+                // DXIL sample intrinsics want immediate offsets in -8..=7 when
+                // the offset word is a constant in range (upstream PR #634).
+                let w = addr_u32(self, 0)?;
+                let folded = self.s.m.int_value(w).and_then(|imm| {
+                    let imm = imm as u32;
+                    let field = |k: usize| {
+                        let x = (imm >> (8 * k) & 0x3F) as i32;
+                        if x >= 32 { x - 64 } else { x }
+                    };
+                    (0..offsets)
+                        .all(|k| (-8..=7).contains(&field(k)))
+                        .then(|| [field(0), field(1), field(2)])
+                });
+                if let Some(fields) = folded {
+                    for (k, o) in os.iter_mut().enumerate().take(offsets) {
+                        *o = self.s.m.i32(fields[k] as u32);
+                    }
+                } else {
+                    for (k, at) in [(0, 26), (1, 18), (2, 10)].into_iter().take(offsets) {
+                        // Bits at..at+5 sign-extended: shift up, then down.
+                        let left = self.s.m.i32(at);
+                        let t = self.s.m.bin(c, Bin::Shl, w, left);
+                        let k26 = self.s.m.i32(26);
+                        os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                    }
                 }
             }
             let mut args = vec![h, sh];
@@ -12429,27 +12458,6 @@ impl<'a> Lower<'a> {
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
-                    if offset_word {
-                        // DXIL wants immediate offsets in -8..=7 here; the
-                        // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
-                        // offsets computed above (upstream refuses those).
-                        let w = addr_val(self, 0)?;
-                        if let Some(w) = self.s.m.int_value(w) {
-                            let w = w as u32;
-                            let field = |k: usize| {
-                                let x = (w >> (8 * k) & 0x3F) as i32;
-                                if x >= 32 { x - 64 } else { x }
-                            };
-                            let n = offsets.min(2);
-                            if (0..n).all(|k| (-8..=7).contains(&field(k))) {
-                                for (k, o) in os.iter_mut().enumerate().take(n) {
-                                    *o = self.s.m.i32(field(k) as u32);
-                                }
-                            }
-                        }
-                    }
                     args.extend(&os);
                     args.push(clamp);
                     call_sample(self, "sample.f32", 60, &args, &mut gathered)
@@ -12543,7 +12551,7 @@ impl<'a> Lower<'a> {
                     call_sample(self, name, op, &args, &mut gathered)
                 }
                 62 => {
-                    let lod = if name == "image_sample_l" {
+                    let lod = if matches!(name, "image_sample_l" | "image_sample_l_o") {
                         let x = addr_packed(self, coord_base, coords)?;
                         to_float(self, x)
                     } else {
@@ -12561,7 +12569,7 @@ impl<'a> Lower<'a> {
                         return Err("a gather of several channels");
                     }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
+                        && matches!(kind, 2 | 7)
                         && spatial == 2
                     {
                         // The host's gather has no level: it read level 0
@@ -12585,13 +12593,39 @@ impl<'a> Lower<'a> {
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
+                        let z0 = self.s.m.i32(0);
+                        let one_i = self.s.m.i32(1);
                         let lod = self.binary(35, lod, zero); // maximum
                         let lod = self.unary(26, lod); // round to nearest
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        // Clamp mip to [0, num_levels - 1] so out-of-range LODs
+                        // sample the coarsest mip rather than returning zeros.
+                        let d0 = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z0]);
+                        let levels = self.s.m.extract(c, d0, 3);
+                        let has_levels = self.s.m.cmp(c, pred::IUGT, levels, one_i);
+                        let max_mip = self.s.m.bin(c, Bin::Sub, levels, one_i);
+                        let max_mip = self.s.m.select(c, has_levels, max_mip, z0);
+                        let in_range = self.s.m.cmp(c, pred::IULT, mip, max_mip);
+                        let mip = self.s.m.select(c, in_range, mip, max_mip);
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                        let z_coord = if kind == 7 {
+                            let slices = self.s.m.extract(c, d0, 2);
+                            let has_slices = self.s.m.cmp(c, pred::IUGT, slices, one_i);
+                            let max_slice = self.s.m.bin(c, Bin::Sub, slices, one_i);
+                            let max_slice = self.s.m.select(c, has_slices, max_slice, z0);
+                            let max_slice_f = self.s.m.cast(c, Cast::UiToFp, max_slice, f32t);
+                            let s = self.unary(26, cs[2]); // round to nearest
+                            let s = self.binary(35, s, zero);
+                            let s = self.binary(36, s, max_slice_f);
+                            self.s.m.cast(c, Cast::FpToSi, s, i32t)
+                        } else {
+                            iu
+                        };
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
@@ -12623,7 +12657,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, z_coord, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                             read = Some(r);
@@ -12671,6 +12705,9 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        // Refresh current block: `call_sample` advances `self.cur` to a merge
+        // block when selecting among immediate static samplers via `Source::Phi`.
+        let c = self.cur;
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
