@@ -718,7 +718,9 @@ impl Batch {
             on_merged(tag, 0);
             return;
         };
-        let mut reading = beside_flag.then(crate::watch::title_memory_reading_now).flatten();
+        let mut reading = beside_flag
+            .then(|| crate::watch::title_memory_reading_now_in(title, title.saturating_add(end)))
+            .flatten();
         let mut beside_addr = if reading.is_some() || beside_flag && anytime() {
             crate::inplace::beside(title, end)
         } else {
@@ -728,7 +730,9 @@ impl Batch {
             // Never hold a `MAPPING` read guard across `watch::landing` / `again_after_change`.
             drop(reading);
             self.flush_direct(on_merged);
-            reading = beside_flag.then(crate::watch::title_memory_reading_now).flatten();
+            reading = beside_flag
+                .then(|| crate::watch::title_memory_reading_now_in(title, title.saturating_add(end)))
+                .flatten();
             beside_addr = if reading.is_some() || beside_flag && anytime() {
                 crate::inplace::beside(title, end)
             } else {
