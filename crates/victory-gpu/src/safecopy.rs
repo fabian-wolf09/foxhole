@@ -50,23 +50,127 @@ std::arch::global_asm!(
     "test r9, r9",
     "jz 4f",
     "vpcmpeqd ymm3, ymm3, ymm3",
+    ".p2align 6",
+    "1:",
+    "cmp r9, 4",
+    "jb 2f",
+    // Fast-skip 4 blocks (128 bytes) when `was == now` (reads only our own
+    // buffers, never touches `[rcx]`).
+    "vmovdqu ymm0, ymmword ptr [r8]",
+    "vpxor ymm0, ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [r8 + 32]",
+    "vpxor ymm1, ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [r8 + 64]",
+    "vpxor ymm2, ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm4, ymmword ptr [r8 + 96]",
+    "vpxor ymm4, ymm4, ymmword ptr [rdx + 96]",
+    "vpor ymm5, ymm0, ymm1",
+    "vpor ymm5, ymm5, ymm2",
+    "vpor ymm5, ymm5, ymm4",
+    "vptest ymm5, ymm5",
+    "jnz 6f",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r8, 128",
+    "sub r9, 4",
+    "jnz 1b",
+    "jmp 9f",
+    "6:",
+    "vptest ymm0, ymm0",
+    "jnz 2f",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "vptest ymm1, ymm1",
+    "jnz 2f",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "vptest ymm2, ymm2",
+    "jnz 2f",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    // Active 32-byte loops: stay in 32-byte mode while blocks differ, with
+    // single-taken-branch loops for full-block (`2:`) and partial-block (`5:`)
+    // runs; only re-enter the 128-byte fast-skip (`1:`) after 4 consecutive
+    // unchanged blocks (`8:`).
+    ".p2align 6",
     "2:",
     "vmovdqu ymm1, ymmword ptr [r8]",
     "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
     "vmovmskps eax, ymm2",
-    "cmp eax, 255",
-    "je 3f",
-    "vpxor ymm2, ymm2, ymm3",
+    "7:",
+    "test eax, eax",
+    "jnz 5f",
     "victory_safe_put_at:",
-    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
-    "victory_safe_put_after:",
-    "nop",
-    "3:",
+    "11:",
+    "vmovdqu ymmword ptr [rcx], ymm1",
     "add rcx, 32",
     "add rdx, 32",
     "add r8, 32",
     "dec r9",
     "jnz 2b",
+    "jmp 9f",
+    ".p2align 6",
+    "5:",
+    "cmp eax, 255",
+    "je 8f",
+    "vpxor ymm2, ymm2, ymm3",
+    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
+    "victory_safe_put_after:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 9f",
+    "vmovdqu ymm1, ymmword ptr [r8]",
+    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm2",
+    "test eax, eax",
+    "jnz 5b",
+    "jmp 11b",
+    // 4 consecutive unchanged blocks before switching back to 128-byte fast-skip.
+    "8:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 9f",
+    "vmovdqu ymm1, ymmword ptr [r8]",
+    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm2",
+    "cmp eax, 255",
+    "jne 7b",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 9f",
+    "vmovdqu ymm1, ymmword ptr [r8]",
+    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm2",
+    "cmp eax, 255",
+    "jne 7b",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 9f",
+    "vmovdqu ymm1, ymmword ptr [r8]",
+    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm2",
+    "cmp eax, 255",
+    "jne 7b",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 1b",
+    "9:",
     "vzeroupper",
     "4:",
     "mov eax, 1",
@@ -93,12 +197,60 @@ std::arch::global_asm!(
     "test r9, r9",
     "jz 6f",
     "vpcmpeqd ymm5, ymm5, ymm5",
+    ".p2align 6",
+    "1:",
+    "cmp r9, 4",
+    "jb 2f",
+    // Fast-skip 4 blocks (128 bytes) when `now == held` (outside the fault
+    // range: reads only our own buffers, never touches `[rcx]`).
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpxor ymm0, ymm0, ymmword ptr [r8]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vpxor ymm1, ymm1, ymmword ptr [r8 + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vpxor ymm2, ymm2, ymmword ptr [r8 + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vpxor ymm3, ymm3, ymmword ptr [r8 + 96]",
+    "vpor ymm4, ymm0, ymm1",
+    "vpor ymm4, ymm4, ymm2",
+    "vpor ymm4, ymm4, ymm3",
+    "vptest ymm4, ymm4",
+    "jnz 8f",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r8, 128",
+    "sub r9, 4",
+    "jnz 1b",
+    "jmp 6f",
+    "8:",
+    "vptest ymm0, ymm0",
+    "jnz 2f",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "vptest ymm1, ymm1",
+    "jnz 2f",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "vptest ymm2, ymm2",
+    "jnz 2f",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    // Active 32-byte loop: stay in 32-byte mode while blocks differ; only
+    // re-enter 128-byte fast-skip (`1:`) after 4 consecutive unchanged blocks (`10:`).
+    ".p2align 6",
     "2:",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
-    "je 5f",
+    "je 10f",
+    "9:",
     "victory_safe_merge_at:",
     "vmovdqu ymm2, ymmword ptr [rcx]",
     "vpblendvb ymm3, ymm0, ymm2, ymm1",
@@ -120,12 +272,49 @@ std::arch::global_asm!(
     "4:",
     "inc r10",
     "vmovdqu ymmword ptr [r8], ymm0",
-    "5:",
     "add rcx, 32",
     "add rdx, 32",
     "add r8, 32",
     "dec r9",
     "jnz 2b",
+    "jmp 6f",
+    // 4 consecutive unchanged blocks before switching back to 128-byte fast-skip.
+    "10:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 6f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "jne 9b",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 6f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "jne 9b",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jz 6f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "jne 9b",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 1b",
     "6:",
     "victory_safe_merge_failed:",
     "vzeroupper",
@@ -616,6 +805,223 @@ mod tests {
                 w.join().expect("no write was undone");
             }
         });
+    }
+
+    /// Exercises every lane of the 4-block (128-byte) AVX2 fast-skip loop,
+    /// full-block stores, partial-block stores, and tail block counts (0..17).
+    #[test]
+    fn merge_and_put_cover_every_lane_of_128_byte_fast_skip() {
+        assert!(on());
+        let pages = Pages::new(4096);
+        for blocks in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17] {
+            let len = blocks * 32;
+            let base: Vec<u8> = (0..len).map(|i| (i * 19 + 3) as u8).collect();
+            for dirty_block in 0..blocks {
+                for full_block in [false, true] {
+                    let mut now = base.clone();
+                    if full_block {
+                        for b in &mut now[dirty_block * 32..(dirty_block + 1) * 32] {
+                            *b ^= 0xFF;
+                        }
+                    } else {
+                        now[dirty_block * 32 + 13] ^= 0x5A;
+                    }
+                    // Verify `put_changed` (both partial masked and full unmasked stores).
+                    // SAFETY: inside `pages`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, len);
+                        assert!(put_changed(pages.0, &base, &now));
+                        assert_eq!(std::slice::from_raw_parts(pages.0, len), now.as_slice());
+                    }
+                    // Verify `merge` (counts + exact bytes + held update).
+                    let mut held = base.clone();
+                    // SAFETY: inside `pages`.
+                    let done = unsafe {
+                        std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, len);
+                        merge(pages.0, now.as_ptr(), held.as_mut_ptr(), len, false)
+                    };
+                    assert!(done.there);
+                    assert_eq!(done.new, 1, "blocks={blocks} dirty={dirty_block} full={full_block}");
+                    assert_eq!(done.dwords, if full_block { 8 } else { 1 });
+                    assert_eq!(held, now);
+                    // SAFETY: inside `pages`.
+                    assert_eq!(unsafe { std::slice::from_raw_parts(pages.0, len) }, now.as_slice());
+                }
+            }
+        }
+        // Dense, periodic, and mixed partial/full/clean patterns exercising every
+        // transition between the 128-byte fast-skip, full-block, partial-block,
+        // and 4-block clean-streak hysteresis loops.
+        let base: Vec<u8> = (0..4096).map(|i| (i * 29 + 11) as u8).collect();
+        for stride in [4usize, 32, 64, 128, 160, 256, 1024] {
+            for full in [false, true] {
+                let mut now = base.clone();
+                let mut expected_blocks = 0u64;
+                let mut expected_dwords = 0u64;
+                for block in (0..128).filter(|&b| (b * 32) % stride == 0) {
+                    expected_blocks += 1;
+                    if full {
+                        for b in &mut now[block * 32..(block + 1) * 32] {
+                            *b ^= 0xFF;
+                        }
+                        expected_dwords += 8;
+                    } else {
+                        now[block * 32 + 4] ^= 0x3C;
+                        expected_dwords += 1;
+                    }
+                }
+                // SAFETY: inside `pages`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 4096);
+                    assert!(put_changed(pages.0, &base, &now));
+                    assert_eq!(std::slice::from_raw_parts(pages.0, 4096), now.as_slice());
+                }
+                let mut held = base.clone();
+                // SAFETY: inside `pages`.
+                let done = unsafe {
+                    std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 4096);
+                    merge(pages.0, now.as_ptr(), held.as_mut_ptr(), 4096, false)
+                };
+                assert!(done.there);
+                assert_eq!(done.new, expected_blocks, "stride={stride} full={full}");
+                assert_eq!(done.dwords, expected_dwords, "stride={stride} full={full}");
+                assert_eq!(held, now);
+                // SAFETY: inside `pages`.
+                assert_eq!(unsafe { std::slice::from_raw_parts(pages.0, 4096) }, now.as_slice());
+            }
+        }
+    }
+
+    /// Faults inside every store/read path of the new `put` and `merge` loops:
+    /// fast-skip into a missing/read-only page (all 4 lanes, partial & full),
+    /// dense full-block/partial-block/periodic loops crossing onto a missing or
+    /// read-only second page, and no fault when the second page has no changes.
+    #[test]
+    fn put_and_merge_fault_cleanly_in_fast_skip_and_dense_loops() {
+        assert!(on());
+        let pages = Pages::new(8192);
+        let base: Vec<u8> = (0..8192).map(|i| (i * 17 + 5) as u8).collect();
+        let mut old = 0u32;
+
+        for decommit in [true, false] {
+            // SAFETY: two committed pages in `pages`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 8192);
+                if decommit {
+                    VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT);
+                } else {
+                    VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
+                }
+            }
+
+            // 1. Fast-skip across 4096 equal bytes, then fault in each lane (0..4)
+            //    on both partial (`vpmaskmovd`) and full-block (`vmovdqu`) stores.
+            for lane in 0..4usize {
+                for full in [false, true] {
+                    let mut now = base.clone();
+                    let off = 4096 + lane * 32;
+                    if full {
+                        for b in &mut now[off..off + 32] {
+                            *b ^= 0xFF;
+                        }
+                    } else {
+                        now[off + 8] ^= 0x5A;
+                    }
+                    // SAFETY: page 0 is RW; page 1 faults inside `victory_safe_put_at..after`.
+                    assert!(
+                        !unsafe { put_changed(pages.0, &base, &now) },
+                        "put_changed must fail: decommit={decommit} lane={lane} full={full}"
+                    );
+                    for take in [false, true] {
+                        let mut held = base.clone();
+                        // SAFETY: page 0 is RW; page 1 faults inside `victory_safe_merge_at..after`.
+                        let done = unsafe { merge(pages.0, now.as_ptr(), held.as_mut_ptr(), 8192, take) };
+                        assert!(
+                            !done.there,
+                            "merge must fail: decommit={decommit} lane={lane} full={full} take={take}"
+                        );
+                        assert_eq!(done.new, 0);
+                        assert_eq!(done.dwords, 0);
+                        assert_eq!(held, if take { now.clone() } else { base.clone() });
+                    }
+                }
+            }
+
+            // 2. Active dense loops crossing from valid page 0 onto faulting page 1:
+            //    every dword changed (full-block `2:`), 1 dword / 32B (partial `5:`),
+            //    and 1 dword / 128B (clean-streak hysteresis `8:` / `10:`).
+            for mode in 0..3u8 {
+                let mut now = base.clone();
+                let (expect_new, expect_dwords) = match mode {
+                    0 => {
+                        for b in &mut now {
+                            *b ^= 0xFF;
+                        }
+                        (128u64, 1024u64)
+                    }
+                    1 => {
+                        for block in 0..256 {
+                            now[block * 32] ^= 0xFF;
+                        }
+                        (128u64, 128u64)
+                    }
+                    _ => {
+                        for block in (0..256).step_by(4) {
+                            now[block * 32] ^= 0xFF;
+                        }
+                        (32u64, 32u64)
+                    }
+                };
+                // SAFETY: page 0 is RW, page 1 faults.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 4096);
+                    assert!(!put_changed(pages.0, &base, &now), "put dense mode={mode} decommit={decommit}");
+                    assert_eq!(std::slice::from_raw_parts(pages.0, 4096), &now[..4096]);
+                }
+                for take in [false, true] {
+                    let mut held = base.clone();
+                    // SAFETY: page 0 is RW, page 1 faults on block 128.
+                    let done = unsafe {
+                        std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 4096);
+                        merge(pages.0, now.as_ptr(), held.as_mut_ptr(), 8192, take)
+                    };
+                    assert!(!done.there, "merge dense mode={mode} decommit={decommit} take={take}");
+                    assert_eq!(done.new, expect_new, "mode={mode}");
+                    assert_eq!(done.dwords, expect_dwords, "mode={mode}");
+                    // SAFETY: page 0 is RW.
+                    assert_eq!(unsafe { std::slice::from_raw_parts(pages.0, 4096) }, &now[..4096]);
+                    assert_eq!(&held[..4096], &now[..4096]);
+                    assert_eq!(&held[4096..], if take { &now[4096..] } else { &base[4096..] });
+                }
+            }
+
+            // 3. Changes on page 0 only, nothing changed on page 1: fast-skip
+            //    never touches faulting page 1 and succeeds.
+            let mut page0_only = base.clone();
+            page0_only[0] ^= 0xFF;
+            page0_only[4064] ^= 0xFF;
+            let mut held = base.clone();
+            // SAFETY: page 0 is RW; page 1 has identical bytes and is never touched.
+            unsafe {
+                std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 4096);
+                assert!(put_changed(pages.0, &base, &page0_only));
+                assert_eq!(std::slice::from_raw_parts(pages.0, 4096), &page0_only[..4096]);
+                std::ptr::copy_nonoverlapping(base.as_ptr(), pages.0, 4096);
+                let done = merge(pages.0, page0_only.as_ptr(), held.as_mut_ptr(), 8192, false);
+                assert!(done.there && done.new == 2 && done.dwords == 2);
+                assert_eq!(held, page0_only);
+            }
+
+            // Restore page 1 to RW before next iteration / drop.
+            // SAFETY: within `pages`.
+            unsafe {
+                if decommit {
+                    VirtualAlloc(pages.0.add(4096).cast(), 4096, MEM_COMMIT, PAGE_READWRITE);
+                } else {
+                    VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+                }
+            }
+        }
     }
 
     #[test]
