@@ -780,8 +780,7 @@ impl RtvRecord {
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
+        self.host_desc(false)
     }
 
     /// The depth view description in the host's type (the same layout).
@@ -789,32 +788,61 @@ impl RtvRecord {
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        self.host_desc(true)
     }
 
     /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
+    /// Without an explicit description, a typeless host copy gets a default
+    /// view matching its actual resource dimension, array/depth size, and
+    /// MSAA sample count in the title's format.
     #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
+    fn host_desc<T>(&self, depth: bool) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
         let mut words = if self.described != 0 {
             self.desc
         } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
+            let format = crate::resource::view_format(self.resource)?;
+            let (dim, depth_or_array, samples) =
+                crate::resource::view_shape(self.resource).unwrap_or((3, 1, 1));
+            if depth {
+                default_dsv_words(format, dim, depth_or_array, samples)
+            } else {
+                default_rtv_words(format, dim, depth_or_array, samples)
+            }
         };
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
+    }
+}
+
+/// Default `D3D12_RENDER_TARGET_VIEW_DESC` words for a null-description RTV on
+/// a typeless host resource (`dim`: `D3D12_RESOURCE_DIMENSION`).
+fn default_rtv_words(format: u32, dim: u32, depth_or_array: u32, samples: u32) -> [u32; 6] {
+    let depth_or_array = depth_or_array.max(1);
+    match dim {
+        2 if depth_or_array > 1 => [format, 3, 0, 0, depth_or_array, 0], // TEXTURE1DARRAY
+        2 => [format, 2, 0, 0, 0, 0],                                    // TEXTURE1D
+        4 => [format, 8, 0, 0, depth_or_array, 0],                       // TEXTURE3D (WSize)
+        _ if samples > 1 && depth_or_array > 1 => [format, 7, 0, depth_or_array, 0, 0], // TEXTURE2DMSARRAY
+        _ if samples > 1 => [format, 6, 0, 0, 0, 0],                     // TEXTURE2DMS
+        _ if depth_or_array > 1 => [format, 5, 0, 0, depth_or_array, 0], // TEXTURE2DARRAY
+        _ => [format, 4, 0, 0, 0, 0],                                    // TEXTURE2D
+    }
+}
+
+/// Default `D3D12_DEPTH_STENCIL_VIEW_DESC` words for a null-description DSV on
+/// a typeless host resource (`words[2]` is `D3D12_DSV_FLAGS = 0`).
+fn default_dsv_words(format: u32, dim: u32, depth_or_array: u32, samples: u32) -> [u32; 6] {
+    let depth_or_array = depth_or_array.max(1);
+    match dim {
+        2 if depth_or_array > 1 => [format, 2, 0, 0, 0, depth_or_array], // TEXTURE1DARRAY
+        2 => [format, 1, 0, 0, 0, 0],                                    // TEXTURE1D
+        _ if samples > 1 && depth_or_array > 1 => [format, 6, 0, 0, depth_or_array, 0], // TEXTURE2DMSARRAY
+        _ if samples > 1 => [format, 5, 0, 0, 0, 0],                     // TEXTURE2DMS
+        _ if depth_or_array > 1 => [format, 4, 0, 0, 0, depth_or_array], // TEXTURE2DARRAY
+        _ => [format, 3, 0, 0, 0, 0],                                    // TEXTURE2D
     }
 }
 
@@ -2218,5 +2246,56 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn default_rtv_and_dsv_words_match_resource_dimensions_and_msaa() {
+        assert_eq!(default_rtv_words(28, 3, 1, 1), [28, 4, 0, 0, 0, 0]);
+        assert_eq!(default_rtv_words(28, 3, 6, 1), [28, 5, 0, 0, 6, 0]);
+        assert_eq!(default_rtv_words(28, 3, 1, 4), [28, 6, 0, 0, 0, 0]);
+        assert_eq!(default_rtv_words(28, 3, 4, 4), [28, 7, 0, 4, 0, 0]);
+        assert_eq!(default_rtv_words(28, 4, 16, 1), [28, 8, 0, 0, 16, 0]);
+        assert_eq!(default_rtv_words(28, 2, 3, 1), [28, 3, 0, 0, 3, 0]);
+
+        assert_eq!(default_dsv_words(40, 3, 1, 1), [40, 3, 0, 0, 0, 0]);
+        assert_eq!(default_dsv_words(40, 3, 6, 1), [40, 4, 0, 0, 0, 6]);
+        assert_eq!(default_dsv_words(40, 3, 1, 4), [40, 5, 0, 0, 0, 0]);
+        assert_eq!(default_dsv_words(40, 3, 4, 4), [40, 6, 0, 0, 4, 0]);
+        assert_eq!(default_dsv_words(40, 2, 3, 1), [40, 2, 0, 0, 0, 3]);
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::Graphics::Direct3D12::*;
+            let w = default_rtv_words(28, 3, 6, 1);
+            let rtv_arr: D3D12_RENDER_TARGET_VIEW_DESC =
+                unsafe { (&raw const w).cast::<D3D12_RENDER_TARGET_VIEW_DESC>().read_unaligned() };
+            assert_eq!(rtv_arr.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+            assert_eq!(unsafe { rtv_arr.Anonymous.Texture2DArray.ArraySize }, 6);
+
+            let w = default_rtv_words(28, 3, 4, 4);
+            let rtv_ms_arr: D3D12_RENDER_TARGET_VIEW_DESC =
+                unsafe { (&raw const w).cast::<D3D12_RENDER_TARGET_VIEW_DESC>().read_unaligned() };
+            assert_eq!(rtv_ms_arr.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY);
+            assert_eq!(unsafe { rtv_ms_arr.Anonymous.Texture2DMSArray.ArraySize }, 4);
+
+            let w = default_rtv_words(28, 4, 16, 1);
+            let rtv_3d: D3D12_RENDER_TARGET_VIEW_DESC =
+                unsafe { (&raw const w).cast::<D3D12_RENDER_TARGET_VIEW_DESC>().read_unaligned() };
+            assert_eq!(rtv_3d.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE3D);
+            assert_eq!(unsafe { rtv_3d.Anonymous.Texture3D.WSize }, 16);
+
+            let w = default_dsv_words(40, 3, 6, 1);
+            let dsv_arr: D3D12_DEPTH_STENCIL_VIEW_DESC =
+                unsafe { (&raw const w).cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>().read_unaligned() };
+            assert_eq!(dsv_arr.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DARRAY);
+            assert_eq!(dsv_arr.Flags, D3D12_DSV_FLAG_NONE);
+            assert_eq!(unsafe { dsv_arr.Anonymous.Texture2DArray.ArraySize }, 6);
+
+            let w = default_dsv_words(40, 3, 4, 4);
+            let dsv_ms_arr: D3D12_DEPTH_STENCIL_VIEW_DESC =
+                unsafe { (&raw const w).cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>().read_unaligned() };
+            assert_eq!(dsv_ms_arr.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY);
+            assert_eq!(unsafe { dsv_ms_arr.Anonymous.Texture2DMSArray.ArraySize }, 4);
+        }
     }
 }

@@ -791,8 +791,9 @@ pub(crate) struct Barrier {
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
+/// Translates one title barrier into zero or more host barriers.
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn push_host_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrier>) {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
@@ -800,48 +801,61 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // A split barrier's first half: its second half transitions.
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
-                return None;
+                return;
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
-            Some(Barrier {
+            let Some((texture, before)) = list.transition(b.first, wanted) else {
+                return;
+            };
+            out.push(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
                 last: u64::from(crate::host::legal_state(texture, wanted)),
-            })
+            });
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
+        1 => {
+            let first = if b.first.is_null() {
                 b.first
             } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
+                let Some(h) = host(b.first) else { return };
+                h
+            };
+            let second = if b.second == 0 {
                 0
             } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                let Some(h) = host(b.second as This) else { return };
+                h as u64
+            };
+            out.push(Barrier { first, second, ..*b });
+        }
+        2 => {
+            if b.first.is_null() {
+                out.push(*b);
+                return;
+            }
+            // A depth texture's unordered access goes to its colour twin (and,
+            // for depth-stencil textures, a separate depth-plane twin): emit
+            // barriers for every twin shaders can write.
+            if let Some(twin) = crate::resource::twin_resource(b.first) {
+                out.push(Barrier {
+                    first: twin.as_raw().cast_const().cast(),
+                    ..*b
+                });
+                if let Some(plane) = crate::resource::twin_plane_resource(b.first) {
+                    out.push(Barrier {
+                        first: plane.as_raw().cast_const().cast(),
+                        ..*b
+                    });
                 }
-            },
-            ..*b
-        }),
-        _ => None,
+            } else if let Some(h) = host(b.first) {
+                out.push(Barrier { first: h, ..*b });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -866,10 +880,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            push_host_barriers(list, b, &mut host);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1461,34 +1475,72 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
+            let (host_format, region) = resolve_plan(
+                (a.Width, a.Height, a.MipLevels),
+                dst_sub,
+                (b.Width, b.Height, b.MipLevels),
+                src_sub,
+                crate::resource::stands_in(dst),
+                a.Format.0 as u32,
+                format,
+            );
+            let format = DXGI_FORMAT(host_format as i32);
+            match region {
+                None => list
+                    .list
+                    .ResolveSubresource(to, dst_sub, from, src_sub, format),
+                Some((right, bottom)) => {
+                    if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+                        // The console clips a larger source to the destination.
+                        let rect = RECT { left: 0, top: 0, right, bottom };
+                        list1.ResolveSubresourceRegion(
+                            to,
+                            dst_sub,
+                            0,
+                            0,
+                            from,
+                            src_sub,
+                            Some(&rect),
+                            format,
+                            D3D12_RESOLVE_MODE_AVERAGE,
+                        );
+                    }
+                }
             }
         }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
+}
+
+/// Computes the host resolve format (applying console-to-PC format mapping)
+/// and, when destination and source subresource mip extents differ, the clipped
+/// `(right, bottom)` region for `ResolveSubresourceRegion`.
+fn resolve_plan(
+    dst: (u64, u32, u16),
+    dst_sub: u32,
+    src: (u64, u32, u16),
+    src_sub: u32,
+    dst_stands_in: bool,
+    dst_format: u32,
+    format: u32,
+) -> (u32, Option<(i32, i32)>) {
+    let host_format = if dst_stands_in {
+        dst_format
+    } else {
+        crate::resource::pc_format(format)
+    };
+    let mip_extent = |(w, h, mips): (u64, u32, u16), sub: u32| -> (u32, u32) {
+        let mip = sub % u32::from(mips).max(1);
+        ((w >> mip).max(1) as u32, (h >> mip).max(1))
+    };
+    let dst_ext = mip_extent(dst, dst_sub);
+    let src_ext = mip_extent(src, src_sub);
+    if dst_ext == src_ext {
+        (host_format, None)
+    } else {
+        (host_format, Some((dst_ext.0.min(src_ext.0) as i32, dst_ext.1.min(src_ext.1) as i32)))
+    }
 }
 
 #[repr(C)]
@@ -2708,5 +2760,36 @@ mod tests {
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
         assert_eq!(release(tex), 0);
+    }
+
+    #[test]
+    fn resolve_plan_maps_console_formats_and_uses_subresource_mip_extents() {
+        // Console depth format 118 (D16_UNORM_S8_UINT) maps via pc_format -> 45 (D24_UNORM_S8_UINT).
+        assert_eq!(
+            resolve_plan((512, 512, 1), 0, (512, 512, 1), 0, false, 45, 118),
+            (45, None)
+        );
+        // Resolving a 512x512 MSAA source (mip 0) into mip 1 of a 1024x1024 destination
+        // has matching 512x512 extents -> direct ResolveSubresource, no region mismatch.
+        assert_eq!(
+            resolve_plan((1024, 1024, 4), 1, (512, 512, 1), 0, false, 28, 28),
+            (28, None)
+        );
+        // Resolving a 512x512 source into mip 2 (256x256) of a 1024x1024 destination
+        // clips the region to the mip-2 extent (256x256), not mip-0 (512x512).
+        assert_eq!(
+            resolve_plan((1024, 1024, 4), 2, (512, 512, 1), 0, false, 28, 28),
+            (28, Some((256, 256)))
+        );
+        // Array slice 1, mip 1 (subresource 5 of a 4-mip array) has 512x512 extent.
+        assert_eq!(
+            resolve_plan((1024, 1024, 4), 5, (1024, 1024, 1), 0, false, 28, 28),
+            (28, Some((512, 512)))
+        );
+        // Stand-in destination keeps its own format.
+        assert_eq!(
+            resolve_plan((256, 256, 1), 0, (256, 256, 1), 0, true, 28, 85),
+            (28, None)
+        );
     }
 }

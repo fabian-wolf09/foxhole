@@ -5145,17 +5145,36 @@ fn make_twinned(
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
 fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+    fn shift(first: &mut u32, count: &mut u32, min_lod: &mut f32, base: u32) {
+        let lost = base.saturating_sub(*first);
+        *first = first.saturating_sub(base);
+        if *count != u32::MAX {
+            *count = count.saturating_sub(lost).max(1);
+        }
+        *min_lod = (*min_lod - base as f32).max(0.0);
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
+    // SAFETY: each arm accesses the union member named by the dimension.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = &mut desc.Anonymous.Texture2D;
+                shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp, base);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = &mut desc.Anonymous.Texture2DArray;
+                shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp, base);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = &mut desc.Anonymous.TextureCube;
+                shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp, base);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = &mut desc.Anonymous.TextureCubeArray;
+                shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp, base);
+            }
+            _ => {}
+        }
     }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Keep a shortened texture's explicit SRV mip range within its host copy.
@@ -7397,5 +7416,64 @@ mod bake_flip_tests {
         assert!(!is_transient_mirror_miss(false, false, false, false));
         assert!(!is_transient_mirror_miss(false, true, true, false));
         assert!(!is_transient_mirror_miss(true, false, true, false));
+    }
+
+    #[test]
+    fn from_base_shifts_2d_array_and_cube_views() {
+        let mut arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 3,
+                    MipLevels: 5,
+                    FirstArraySlice: 0,
+                    ArraySize: 2,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 3.5,
+                },
+            },
+            ..Default::default()
+        };
+        from_base(&mut arr, 2);
+        // SAFETY: ViewDimension is TEXTURE2DARRAY.
+        let t = unsafe { arr.Anonymous.Texture2DArray };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (1, 5));
+        assert_eq!(t.ResourceMinLODClamp, 1.5);
+
+        let mut cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: 1,
+                    MipLevels: 6,
+                    ResourceMinLODClamp: 1.0,
+                },
+            },
+            ..Default::default()
+        };
+        from_base(&mut cube, 3);
+        // SAFETY: ViewDimension is TEXTURECUBE.
+        let c = unsafe { cube.Anonymous.TextureCube };
+        assert_eq!((c.MostDetailedMip, c.MipLevels), (0, 4));
+        assert_eq!(c.ResourceMinLODClamp, 0.0);
+
+        let mut cube_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: 2,
+                    MipLevels: u32::MAX,
+                    First2DArrayFace: 0,
+                    NumCubes: 2,
+                    ResourceMinLODClamp: 2.0,
+                },
+            },
+            ..Default::default()
+        };
+        from_base(&mut cube_arr, 2);
+        // SAFETY: ViewDimension is TEXTURECUBEARRAY.
+        let ca = unsafe { cube_arr.Anonymous.TextureCubeArray };
+        assert_eq!((ca.MostDetailedMip, ca.MipLevels), (0, u32::MAX));
+        assert_eq!(ca.ResourceMinLODClamp, 0.0);
     }
 }
